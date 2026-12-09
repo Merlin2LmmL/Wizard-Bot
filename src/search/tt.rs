@@ -1,4 +1,3 @@
-use crate::position::Move;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -12,11 +11,12 @@ pub enum Bound {
 /// Decoded view of a table slot.
 #[derive(Copy, Clone)]
 pub struct TTEntry {
-    pub key: u64,
     pub depth: i32,
     pub score: i32,
+    pub eval: i32,
     pub bound: Bound,
-    pub best_move: Move,
+    /// Low 16 bits of the move (from, to, flag); 0 = no move.
+    pub best_move: u16,
     pub generation: u8,
 }
 
@@ -24,8 +24,7 @@ pub struct TTEntry {
 // key ^ data. A torn read (another thread wrote between our two loads)
 // fails the `check ^ data == key` test and is treated as a miss, so no
 // locks are needed.
-//   data: move:22 | score:21 | depth:8 | bound:2 | generation:6
-// Move::NULL (all ones) is stored as the 22-bit all-ones pattern.
+//   data: move:16 | score:16 | eval:16 | depth:8 | bound:2 | generation:6
 #[repr(C)]
 struct Slot {
     check: AtomicU64,
@@ -35,34 +34,32 @@ struct Slot {
 const EMPTY_DATA: u64 = 0;
 
 #[inline(always)]
-fn pack(depth: i32, score: i32, bound: Bound, best_move: Move, gen: u8) -> u64 {
+fn pack(depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, gen: u8) -> u64 {
     let b = match bound {
         Bound::Exact => 0u64,
         Bound::Lower => 1,
         Bound::Upper => 2,
     };
     // depth is stored +1 so an all-zero word means "empty"
-    ((best_move.0 as u64 & 0x3F_FFFF) << 37)
-        | (((score.clamp(-(1 << 20) + 1, (1 << 20) - 1) + (1 << 20)) as u64 & 0x1F_FFFF) << 16)
+    ((best_move as u64) << 48)
+        | ((score as i16 as u16 as u64) << 32)
+        | ((eval as i16 as u16 as u64) << 16)
         | (((depth + 1).clamp(1, 255) as u64) << 8)
         | (b << 6)
         | (gen as u64 & 0x3F)
 }
 
 #[inline(always)]
-fn unpack(key: u64, d: u64) -> TTEntry {
+fn unpack(d: u64) -> TTEntry {
     TTEntry {
-        key,
+        best_move: (d >> 48) as u16,
+        score: (d >> 32) as u16 as i16 as i32,
+        eval: (d >> 16) as u16 as i16 as i32,
         depth: ((d >> 8) & 0xFF) as i32 - 1,
-        score: ((d >> 16) & 0x1F_FFFF) as i32 - (1 << 20),
         bound: match (d >> 6) & 3 {
             0 => Bound::Exact,
             1 => Bound::Lower,
             _ => Bound::Upper,
-        },
-        best_move: {
-            let m = ((d >> 37) & 0x3F_FFFF) as u32;
-            if m == 0x3F_FFFF { Move::NULL } else { Move(m) }
         },
         generation: (d & 0x3F) as u8,
     }
@@ -119,15 +116,14 @@ impl TranspositionTable {
         for slot in bucket.iter() {
             let d = slot.data.load(Ordering::Relaxed);
             if d != EMPTY_DATA && slot.check.load(Ordering::Relaxed) ^ d == key {
-                return Some(unpack(key, d));
+                return Some(unpack(d));
             }
         }
         None
     }
-    pub(crate) fn store(&self, key: u64, depth: i32, score: i32, bound: Bound, best_move: Move) {
+    pub(crate) fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, mut best_move: u16) {
         let bucket = &self.buckets[self.bucket_idx(key)].0;
         let gen = self.generation.load(Ordering::Relaxed);
-        let new = pack(depth, score, bound, best_move, gen);
 
         let mut replace = 0;
         let mut worst_value = i32::MAX;
@@ -137,17 +133,19 @@ impl TranspositionTable {
                 replace = i;
                 break;
             }
+            let old = unpack(d);
             if slot.check.load(Ordering::Relaxed) ^ d == key {
-                // Same position: keep a deeper entry from this search unless
-                // the new result is exact.
-                let old = unpack(key, d);
-                if depth >= old.depth || bound == Bound::Exact || old.generation != gen {
-                    slot.data.store(new, Ordering::Relaxed);
-                    slot.check.store(key ^ new, Ordering::Relaxed);
+                // Same position: don't let a much shallower bound replace a
+                // deeper result from this search.
+                if bound != Bound::Exact && old.generation == gen && depth + 3 < old.depth {
+                    return;
                 }
-                return;
+                if best_move == 0 {
+                    best_move = old.best_move;
+                }
+                replace = i;
+                break;
             }
-            let old = unpack(0, d);
             let age = (gen.wrapping_sub(old.generation) & 0x3F) as i32;
             let value = old.depth - 8 * age;
             if value < worst_value {
@@ -155,6 +153,7 @@ impl TranspositionTable {
                 replace = i;
             }
         }
+        let new = pack(depth, score, eval, bound, best_move, gen);
         let slot = &bucket[replace];
         slot.data.store(new, Ordering::Relaxed);
         slot.check.store(key ^ new, Ordering::Relaxed);
@@ -178,8 +177,8 @@ impl SharedSearch {
     pub fn probe(&self, key: u64) -> Option<TTEntry> {
         self.tt.probe(key)
     }
-    pub fn store(&self, key: u64, depth: i32, score: i32, bound: Bound, best_move: Move) {
-        self.tt.store(key, depth, score, bound, best_move);
+    pub fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16) {
+        self.tt.store(key, depth, score, eval, bound, best_move);
     }
     pub fn new_generation(&self) {
         self.tt.new_generation();

@@ -2,7 +2,8 @@ use crate::bitboard::*;
 use crate::position::*;
 use crate::nnue::inference::{NnueEvaluator};
 
-pub const MATE_SCORE: i32 = 100_000;
+/// Fits in the i16 score field of a transposition table entry.
+pub const MATE_SCORE: i32 = 32_000;
 
 type Pst = [[i32; 8]; 8];
 
@@ -145,6 +146,7 @@ const MAX_PHASE: i32 = 24;
 // refresh_all_nnue_accumulators(), which need to build a fresh
 // nnue::position::Position whenever a king move forces a full accumulator
 // refresh for that perspective.
+#[cfg(test)]
 pub(crate) fn to_nnue(pos: &crate::position::Position) -> crate::nnue::position::Position {
     let mut board = [crate::nnue::position::NO_PIECE; 64];
     let mut king_square = [0u32; 2];
@@ -179,22 +181,11 @@ pub(crate) fn to_nnue(pos: &crate::position::Position) -> crate::nnue::position:
 }
 
 
-// wasm32 has no filesystem, so the .nnue file is embedded directly into the
-// binary at compile time. Native builds still read it from disk, matching
-// however you actually run the UCI binary. Adjust the relative path below
-// if the .nnue file does not sit at the crate root alongside Cargo.toml.
-#[cfg(target_arch = "wasm32")]
+// Embedded so the engine doesn't depend on the working directory.
 static NNUE_BYTES: &[u8] = include_bytes!("../nn-5af11540bbfe.nnue");
 
 fn load_nnue() -> Result<NnueEvaluator, String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        NnueEvaluator::load_from_bytes(NNUE_BYTES)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        NnueEvaluator::load("nn-5af11540bbfe.nnue")
-    }
+    NnueEvaluator::load_from_bytes(NNUE_BYTES)
 }
 
 /// Loads (once) and caches the NNUE evaluator. We store the full `Result`,
@@ -272,27 +263,15 @@ fn classical_evaluate(pos: &Position) -> i32 {
     (mg_score * phase + eg_score * (MAX_PHASE - phase)) / MAX_PHASE
 }
 
-/// PERF: previously built a fresh `nnue::position::Position` and ran a full
-/// accumulator refresh (both perspectives) on every single call -- the
-/// call site the incremental-accumulator work targeted. Now reads
-/// `pos.nnue_accum[WHITE]` / `pos.nnue_accum[BLACK]`, which
-/// `crate::position::Position` keeps current incrementally across
-/// make_move/unmake_move (full refresh only on king moves; see
-/// `Position::toggle_piece_feature`). No behavior change -- same raw score,
-/// same `* 100 / 328` centipawn scaling -- purely how the accumulators get
-/// there.
-pub fn evaluate(pos: &Position, mobility_moves: Option<&MoveList>) -> i32 {
-    let _ = mobility_moves; // reserved for future mobility terms
+/// Static evaluation in centipawns from the side to move's point of view.
+pub fn evaluate(pos: &mut Position) -> i32 {
     match nnue() {
         Some(evaluator) => {
+            pos.update_nnue();
             let stm: u32 = if pos.side_to_move == Color::White { 0 } else { 1 };
             let piece_count = pos.occ_all.count_ones();
-            let raw = evaluator.evaluate_with_accumulators(
-                &pos.nnue_accum[0],
-                &pos.nnue_accum[1],
-                stm,
-                piece_count,
-            );
+            let acc = pos.nnue.current();
+            let raw = evaluator.evaluate_with_accumulators(&acc[0], &acc[1], stm, piece_count);
             raw * 100 / 328
         }
         None => classical_evaluate(pos),
@@ -304,10 +283,8 @@ mod tests {
     use super::*;
     #[test]
     fn startpos_eval_is_near_zero() {
-        let pos = Position::startpos();
-        let mut list = MoveList::new();
-        crate::movegen::generate_legal_moves(&pos, &mut list);
-        let e = evaluate(&pos, Some(&list));
+        let mut pos = Position::startpos();
+        let e = evaluate(&mut pos);
         assert!(e.abs() < 100, "startpos eval too far from 0: {}", e);
     }
 }

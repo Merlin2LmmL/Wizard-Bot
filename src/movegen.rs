@@ -476,15 +476,10 @@ fn gen_pawn_moves(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveLi
                 let captured_pawn_sq = sq(from_rank, file_of(epsq));
                 let occ_after = (pos.occ_all & !bit(from) & !bit(captured_pawn_sq)) | bit(epsq);
                 let ksq = pos.king_square[us.idx()];
-                if attackers_of(pos, them, ksq, occ_after) == 0 {
-                    // checkmask/pin still apply in the normal sense for the
-                    // moving pawn's own destination (approximate: ep capture
-                    // must still address check / respect the pawn's own pin,
-                    // in addition to the special discovered-check test above)
-                    let addresses_check = ctx.checkmask & (bit(epsq) | bit(captured_pawn_sq)) != 0;
-                    if addresses_check && pin_ok(epsq) {
-                        list.push(Move::new(from, epsq, MoveFlag::EpCapture, PieceType::Pawn, PieceType::Pawn));
-                    }
+                // This covers checks and pins alike. The captured pawn is
+                // still on `pos`, so don't count it as an attacker.
+                if attackers_of(pos, them, ksq, occ_after) & !bit(captured_pawn_sq) == 0 {
+                    list.push(Move::new(from, epsq, MoveFlag::EpCapture, PieceType::Pawn, PieceType::Pawn));
                 }
             }
         }
@@ -586,6 +581,54 @@ pub fn see(pos: &Position, m: Move) -> i32 {
         depth -= 1;
     }
     gain[0]
+}
+
+/// Does `m` win at least `threshold` centipawns once all recaptures on the
+/// target square are played out? Works for quiet moves too.
+pub fn see_ge(pos: &Position, m: Move, threshold: i32) -> bool {
+    let flag = m.flag();
+    if flag.is_promotion() || matches!(flag, MoveFlag::EpCapture | MoveFlag::KingCastle | MoveFlag::QueenCastle) {
+        return threshold <= 0;
+    }
+    let from = m.from_sq();
+    let to = m.to_sq();
+    let mut swap = if flag.is_capture() { piece_value(m.captured()) } else { 0 } - threshold;
+    if swap < 0 {
+        return false;
+    }
+    swap = piece_value(m.piece()) - swap;
+    if swap <= 0 {
+        return true;
+    }
+
+    let mut occ = (pos.occ_all & !bit(from)) | bit(to);
+    let mut side = pos.side_to_move;
+    let mut result = true;
+    loop {
+        side = side.opponent();
+        let attackers = attackers_of(pos, side, to, occ) & occ & !bit(to);
+        if attackers == 0 {
+            break;
+        }
+        result = !result;
+        // least valuable attacker first
+        let (pt, bb) = PIECE_TYPES
+            .iter()
+            .map(|&pt| (pt, attackers & pos.pieces[side.idx()][pt as usize]))
+            .find(|&(_, bb)| bb != 0)
+            .unwrap();
+        if pt == PieceType::King {
+            // the king may only recapture if nothing can take it back
+            let defended = attackers_of(pos, side.opponent(), to, occ) & occ & !bit(to) != 0;
+            return if defended { !result } else { result };
+        }
+        swap = piece_value(pt) - swap;
+        if swap < result as i32 {
+            break;
+        }
+        occ &= !(bb & bb.wrapping_neg());
+    }
+    result
 }
 
 #[allow(dead_code)]
@@ -724,6 +767,14 @@ mod tests {
         let quiet = list.as_slice().iter().copied().find(|m| !m.flag().is_capture()).unwrap();
         let ctx = compute_checking_squares(&pos, pos.side_to_move);
         assert!(!gives_check(&pos, quiet, &ctx));
+    }
+
+    #[test]
+    fn en_passant_can_capture_the_checking_pawn() {
+        let pos = Position::from_fen("8/8/8/6k1/5Pp1/8/8/4K3 b - f3 0 1").unwrap();
+        let mut list = MoveList::new();
+        generate_legal_moves(&pos, &mut list);
+        assert!(list.as_slice().iter().any(|m| m.to_uci() == "g4f3"));
     }
 
     #[test]

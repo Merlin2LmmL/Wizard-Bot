@@ -14,6 +14,7 @@ pub mod features;
 pub mod inference;
 pub mod layers;
 pub mod loader;
+pub mod stack;
 pub mod transformer;
 
 #[cfg(test)]

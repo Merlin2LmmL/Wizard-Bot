@@ -36,6 +36,13 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
+    /// The accumulator of an empty board.
+    pub fn from_biases(ft: &FeatureTransformer) -> Self {
+        let mut acc = Self::new_zeroed();
+        acc.accumulation.copy_from_slice(&ft.biases);
+        acc
+    }
+
     /// A placeholder accumulator with no features applied. Used as the
     /// initial value before the first real refresh (e.g. at Position
     /// construction, or when NNUE isn't loaded and the value is simply
@@ -118,6 +125,56 @@ pub fn apply_feature(accum: &mut Accumulator, ft: &FeatureTransformer, index: u3
         }
         for k in 0..PSQT_BUCKETS {
             accum.psqt_accumulation[k] = accum.psqt_accumulation[k].wrapping_sub(psqt_row[k]);
+        }
+    }
+}
+
+/// `next = prev + adds - subs`, in a single pass for the common move shapes.
+pub fn apply_delta(prev: &Accumulator, next: &mut Accumulator, ft: &FeatureTransformer, adds: &[u32], subs: &[u32]) {
+    #[inline(always)]
+    fn col(ft: &FeatureTransformer, i: u32) -> &[i16; HALF_DIMENSIONS] {
+        ft.weight_column(i)[..HALF_DIMENSIONS].try_into().unwrap()
+    }
+    match (adds, subs) {
+        (&[a], &[s]) => {
+            let (a, s) = (col(ft, a), col(ft, s));
+            for j in 0..HALF_DIMENSIONS {
+                next.accumulation[j] = prev.accumulation[j].wrapping_add(a[j]).wrapping_sub(s[j]);
+            }
+        }
+        (&[a], &[s1, s2]) => {
+            let (a, s1, s2) = (col(ft, a), col(ft, s1), col(ft, s2));
+            for j in 0..HALF_DIMENSIONS {
+                next.accumulation[j] = prev.accumulation[j].wrapping_add(a[j]).wrapping_sub(s1[j]).wrapping_sub(s2[j]);
+            }
+        }
+        _ => {
+            next.accumulation = prev.accumulation;
+            for &i in adds {
+                let c = col(ft, i);
+                for j in 0..HALF_DIMENSIONS {
+                    next.accumulation[j] = next.accumulation[j].wrapping_add(c[j]);
+                }
+            }
+            for &i in subs {
+                let c = col(ft, i);
+                for j in 0..HALF_DIMENSIONS {
+                    next.accumulation[j] = next.accumulation[j].wrapping_sub(c[j]);
+                }
+            }
+        }
+    }
+    next.psqt_accumulation = prev.psqt_accumulation;
+    for &i in adds {
+        let row = ft.psqt_row(i);
+        for k in 0..PSQT_BUCKETS {
+            next.psqt_accumulation[k] = next.psqt_accumulation[k].wrapping_add(row[k]);
+        }
+    }
+    for &i in subs {
+        let row = ft.psqt_row(i);
+        for k in 0..PSQT_BUCKETS {
+            next.psqt_accumulation[k] = next.psqt_accumulation[k].wrapping_sub(row[k]);
         }
     }
 }

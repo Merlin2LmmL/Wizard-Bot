@@ -1,5 +1,6 @@
+use super::ordering::History;
 use super::tt::SharedSearch;
-use super::{now_ms, GO_TOKEN, MAX_PLY, STOP_FLAG};
+use super::{now_ms, GO_TOKEN, HELPER_STOP, MAX_PLY, STOP_FLAG};
 use crate::position::Move;
 use std::sync::atomic::Ordering;
 
@@ -8,48 +9,68 @@ pub struct SearchLimits {
     pub deadline_ms: f64, // absolute JS Date.now() timestamp
 }
 
+/// Per-ply information the children look back at.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub static_eval: i32,
+    /// piece * 64 + to-square of the move made from this ply, for
+    /// continuation history. None after a null move.
+    pub piece_to: Option<usize>,
+    pub killers: [Move; 2],
+}
+
 pub struct ThreadLocalSearch {
-    pub killers: [[Move; 2]; MAX_PLY],
-    pub history: [[i32; 64]; 64],
-    pub countermove: [[Move; 64]; 64],
-    // Replaced mutable `excluded_move` with explicit `excluded: Move` param
-    // on negamax() (see negamax.rs) — avoids mutable side-channel.
+    pub history: History,
+    pub stack: [Frame; MAX_PLY + 4],
+    pub pv: Vec<[Move; MAX_PLY]>,
+    pub pv_len: [usize; MAX_PLY],
     pub rep_stack: Vec<u64>,
+    /// Length of `rep_stack` at the root: earlier entries are game history.
+    pub rep_root: usize,
+    pub root_moves: Vec<Move>,
+    /// Best root move of the running iteration, if any move has finished.
+    pub root_best: Move,
+    pub root_score: i32,
+    pub root_depth: i32,
+    /// Nodes spent on the current best root move, for time management.
+    pub best_effort: u64,
     pub nodes: u64,
     pub go_token: u32,
     pub stopped: bool,
     pub deadline_ms: f64,
-    pub max_depth: i32,
-    // TEMPDEBUG: diagnostic timing counters (ns accumulated per-thread)
-    pub time_in_book_filter_ns: u64,
-    pub time_in_tt_probe_ns: u64,
-    pub time_in_singular_ext_ns: u64,
-    pub time_in_static_eval_ns: u64,
-    pub time_in_probcut_ns: u64,
-    pub time_in_check_detect_ns: u64,
-    pub time_in_see_ns: u64,
+    pub helper: bool,
 }
 
 impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
-            killers: [[Move::NULL; 2]; MAX_PLY],
-            history: [[0; 64]; 64],
-            countermove: [[Move::NULL; 64]; 64],
+            history: History::new(),
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2] }; MAX_PLY + 4],
+            pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
+            pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),
+            rep_root: 0,
+            root_moves: Vec::new(),
+            root_best: Move::NULL,
+            root_score: 0,
+            root_depth: 0,
+            best_effort: 0,
             nodes: 0,
             go_token: 0,
             stopped: false,
             deadline_ms: 0.0,
-            max_depth: 32,
-            time_in_book_filter_ns: 0,
-            time_in_tt_probe_ns: 0,
-            time_in_singular_ext_ns: 0,
-            time_in_static_eval_ns: 0,
-            time_in_probcut_ns: 0,
-            time_in_check_detect_ns: 0,
-            time_in_see_ns: 0,
+            helper: false,
         }
+    }
+
+    /// Prefix `m` to the child's principal variation.
+    pub(crate) fn update_pv(&mut self, ply: usize, m: Move) {
+        let child_len = if ply + 1 < MAX_PLY { self.pv_len[ply + 1].min(MAX_PLY - 1) } else { 0 };
+        self.pv[ply][0] = m;
+        for i in 0..child_len {
+            self.pv[ply][i + 1] = self.pv[ply + 1][i];
+        }
+        self.pv_len[ply] = child_len + 1;
     }
 }
 
@@ -71,18 +92,18 @@ impl SearchState {
     }
 
     pub(crate) fn time_up(&mut self) -> bool {
-        // Check deadline on node 1 (not just every 4096) so late-started threads
-        // discover timeout immediately before doing real work.
-        if self.local.nodes % 4096 != 0 && self.local.nodes != 1 {
-            return self.local.stopped;
+        if self.local.stopped {
+            return true;
         }
-        if STOP_FLAG.load(Ordering::Relaxed) {
-            self.local.stopped = true;
+        // The first iteration always finishes so there is a move to play.
+        if self.local.nodes % 1024 != 0 || self.local.root_depth <= 1 {
+            return false;
         }
-        if self.local.go_token != GO_TOKEN.load(Ordering::Relaxed) {
-            self.local.stopped = true;
-        }
-        if now_ms() >= self.local.deadline_ms {
+        if STOP_FLAG.load(Ordering::Relaxed)
+            || self.local.go_token != GO_TOKEN.load(Ordering::Relaxed)
+            || (self.local.helper && HELPER_STOP.load(Ordering::Relaxed))
+            || now_ms() >= self.local.deadline_ms
+        {
             self.local.stopped = true;
         }
         self.local.stopped
@@ -94,18 +115,23 @@ impl SearchState {
     pub(crate) fn pop_rep(&mut self) {
         self.local.rep_stack.pop();
     }
+    /// A position repeated inside the search tree counts as a draw at once;
+    /// one that only occurred in the game needs to have occurred twice.
     pub(crate) fn is_search_repetition(&self, key: u64, halfmove_clock: u16) -> bool {
-        let look_back = halfmove_clock as usize;
-        let len = self.local.rep_stack.len();
-        if len == 0 {
-            return false;
-        }
-        let start = len.saturating_sub(look_back);
-        let mut matches = 0;
-        for i in (start..len).rev() {
-            if self.local.rep_stack[i] == key {
-                matches += 1;
-                if matches >= 2 {
+        let stack = &self.local.rep_stack;
+        let len = stack.len();
+        let start = len.saturating_sub(halfmove_clock as usize);
+        let mut seen = 0;
+        // only positions with the same side to move: 2, 4, ... plies back
+        let mut i = len;
+        while i >= start + 2 {
+            i -= 2;
+            if stack[i] == key {
+                if i >= self.local.rep_root {
+                    return true;
+                }
+                seen += 1;
+                if seen >= 2 {
                     return true;
                 }
             }
