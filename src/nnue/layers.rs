@@ -100,11 +100,47 @@ impl AffineLayer {
     ///   output[i] = sum;
     pub fn propagate_into(&self, input: &[u8], output: &mut [i32]) {
         debug_assert_eq!(input.len(), self.input_dimensions);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if self.input_dimensions % 32 == 0 && self.output_dimensions % 4 == 0 {
+            unsafe { self.propagate_avx2(input, output) };
+            return;
+        }
         for i in 0..self.output_dimensions {
             let offset = i * self.padded_input_dimensions;
             let row = &self.weights[offset..offset + self.input_dimensions];
             let dot: i32 = row.iter().zip(input).map(|(&w, &x)| w as i32 * x as i32).sum();
             output[i] = self.biases[i].wrapping_add(dot);
+        }
+    }
+}
+
+impl AffineLayer {
+    /// Four output rows at a time. Inputs are at most 127, so the i16
+    /// pairwise sums of maddubs can't saturate.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn propagate_avx2(&self, input: &[u8], output: &mut [i32]) {
+        use std::arch::x86_64::*;
+        assert!(output.len() >= self.output_dimensions);
+        assert!(self.weights.len() >= self.output_dimensions * self.padded_input_dimensions);
+        let ones = _mm256_set1_epi16(1);
+        let stride = self.padded_input_dimensions;
+        for i in (0..self.output_dimensions).step_by(4) {
+            let mut sums = [_mm256_setzero_si256(); 4];
+            for j in (0..self.input_dimensions).step_by(32) {
+                let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
+                for (k, sum) in sums.iter_mut().enumerate() {
+                    let w = _mm256_loadu_si256(self.weights.as_ptr().add((i + k) * stride + j) as *const __m256i);
+                    let pairs = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones);
+                    *sum = _mm256_add_epi32(*sum, pairs);
+                }
+            }
+            let ab = _mm256_hadd_epi32(sums[0], sums[1]);
+            let cd = _mm256_hadd_epi32(sums[2], sums[3]);
+            let abcd = _mm256_hadd_epi32(ab, cd);
+            let total = _mm_add_epi32(_mm256_castsi256_si128(abcd), _mm256_extracti128_si256::<1>(abcd));
+            let biases = _mm_loadu_si128(self.biases.as_ptr().add(i) as *const __m128i);
+            _mm_storeu_si128(output.as_mut_ptr().add(i) as *mut __m128i, _mm_add_epi32(total, biases));
         }
     }
 }

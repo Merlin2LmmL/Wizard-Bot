@@ -2,7 +2,6 @@ use super::thread_state::SearchState;
 use super::MAX_MATE_PLY;
 use crate::bitboard::*;
 use crate::eval::MATE_SCORE;
-use crate::movegen::is_in_check;
 use crate::position::*;
 
 pub(crate) fn score_to_tt(score: i32, ply: i32) -> i32 {
@@ -26,6 +25,10 @@ pub(crate) fn score_from_tt(score: i32, ply: i32) -> i32 {
 }
 
 pub(crate) fn is_insufficient_material(pos: &Position) -> bool {
+    let heavy = [PieceType::Pawn, PieceType::Rook, PieceType::Queen];
+    if heavy.iter().any(|&pt| pos.pieces[0][pt as usize] | pos.pieces[1][pt as usize] != 0) {
+        return false;
+    }
     let total_pieces: u32 = (0..2)
         .map(|c| (0..6).map(|pt| popcount(pos.pieces[c][pt])).sum::<u32>())
         .sum();
@@ -76,30 +79,6 @@ pub(crate) fn is_insufficient_material(pos: &Position) -> bool {
 /// move list, so callers can test it before generating moves.
 pub(crate) fn draw_score(pos: &Position, state: &SearchState) -> Option<i32> {
     if is_insufficient_material(pos) || pos.halfmove_clock >= 100 || state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
-        return Some(0);
-    }
-    None
-}
-
-/// Terminal / draw score, or None if the position is not terminal/drawn
-/// (i.e. caller should call evaluate()).
-pub(crate) fn terminal_score(
-    pos: &Position,
-    state: &SearchState,
-    ply: i32,
-    has_legal_moves: bool,
-) -> Option<i32> {
-    if !has_legal_moves {
-        return Some(if is_in_check(pos, pos.side_to_move) {
-            -(MATE_SCORE - ply)
-        } else {
-            0
-        });
-    }
-    if is_insufficient_material(pos) || pos.halfmove_clock >= 100 {
-        return Some(0);
-    }
-    if state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
         return Some(0);
     }
     None

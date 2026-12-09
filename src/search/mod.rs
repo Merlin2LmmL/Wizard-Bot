@@ -1,21 +1,12 @@
 //! Search module entry point.
 //!
-//! Split out of a single ~1200-line `search.rs` into focused submodules:
-//! - `tt`             - transposition table + cross-thread shared search state
-//! - `thread_state`   - per-thread search state (killers/history/etc.) and SearchLimits
-//! - `ordering`        - move scoring / selection-sort move ordering
-//! - `helpers`         - small shared helpers (terminal detection, mate-score TT adjustment)
-//! - `quiescence`       - quiescence search
-//! - `negamax`          - the main alpha-beta negamax search
-//! - `iterative_deepening` - outer iterative-deepening/aspiration driver, root
-//!    move parallelization, opening-book filtering, and PV extraction
-//!
-//! Public API is unchanged from the old single-file module: everything that
-//! used to be reachable as `crate::search::X` still is, via the re-exports
-//! below. If your crate root has `mod search;` pointing at the old
-//! `src/search.rs`, just replace that file with this `src/search/` directory
-//! (Rust treats `search/mod.rs` as equivalent to `search.rs`) -- no changes
-//! needed elsewhere.
+//! - `tt`                  - lockless transposition table
+//! - `thread_state`        - per-thread search state and SearchLimits
+//! - `ordering`            - history tables and move picker
+//! - `helpers`             - draw detection, mate-score TT adjustment
+//! - `quiescence`          - quiescence search
+//! - `negamax`             - the main alpha-beta search
+//! - `iterative_deepening` - iterative deepening, aspiration, time use, Lazy SMP
 
 mod helpers;
 mod iterative_deepening;
@@ -29,20 +20,40 @@ pub use iterative_deepening::{iterative_deepening, RootResult};
 pub use thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
 pub use tt::{Bound, SharedSearch, TTEntry, TranspositionTable};
 
+use crate::eval::{evaluate, MATE_SCORE};
+use crate::position::Position;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 pub static GO_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// f64 bits of the "don't start another iteration after this" time (0 = none).
 pub static SOFT_DEADLINE_BITS: AtomicU64 = AtomicU64::new(0);
+/// Tells Lazy SMP helper threads that the main thread has finished.
+pub(crate) static HELPER_STOP: AtomicBool = AtomicBool::new(false);
 
-pub(crate) const QUIESCENCE_MAX_PLY: i32 = 6;
 pub(crate) const MAX_PLY: usize = 128;
 pub(crate) const MAX_MATE_PLY: i32 = 1000;
 
-// Cap total line extensions to bound worst-case depth collapse independently
-// of remaining search depth.
-pub(crate) const MAX_LINE_EXTENSIONS: i32 = 8;
+/// Late move reduction for the `move_count`th move at `depth`.
+pub(crate) fn lmr(depth: i32, move_count: i32) -> i32 {
+    static TABLE: std::sync::OnceLock<[[u8; 64]; 64]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [[0u8; 64]; 64];
+        for d in 1..64 {
+            for m in 1..64 {
+                t[d][m] = (0.8 + (d as f64).ln() * (m as f64).ln() / 2.4) as u8;
+            }
+        }
+        t
+    });
+    table[depth.clamp(0, 63) as usize][move_count.clamp(0, 63) as usize] as i32
+}
+
+/// NNUE eval, faded towards a draw as the fifty-move counter runs up.
+pub(crate) fn static_eval(pos: &mut Position) -> i32 {
+    let v = evaluate(pos) * (200 - pos.halfmove_clock.min(100) as i32) / 200;
+    v.clamp(-(MATE_SCORE - 2000), MATE_SCORE - 2000)
+}
 
 /// wasm32-unknown-unknown has no OS clock: std::time::SystemTime::now()
 /// panics outright there ("time not implemented on this platform"), it

@@ -1,359 +1,382 @@
-use super::helpers::{draw_score, score_from_tt, score_to_tt, terminal_score};
-use super::ordering::MoveOrderer;
+use super::helpers::{draw_score, score_from_tt, score_to_tt};
+use super::ordering::{piece_to, MovePicker};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
-use super::{MAX_LINE_EXTENSIONS, MAX_PLY, QUIESCENCE_MAX_PLY};
-use crate::eval::{evaluate, MATE_SCORE};
-use crate::movegen::{compute_checking_squares, gives_check, is_in_check};
+use super::{lmr, static_eval, MAX_PLY};
+use crate::eval::MATE_SCORE;
+use crate::movegen::{compute_checking_squares, generate_legal_moves, gives_check, is_in_check, see_ge};
 use crate::position::*;
 
-/// `excluded`: the move this call must pretend doesn't exist, or
-/// `Move::NULL` for a normal search. Only ever non-null when this call is
-/// itself the singular-extension verification search of its own parent
-/// node (same `pos`, same `ply` -- no move has been made relative to the
-/// caller). See the singular-extension block below for why this replaced
-/// the old `state.local.excluded_move` field, which nothing ever read.
-///
-/// `ext`: total extensions (check extensions + singular extensions)
-/// already spent along the current line, from the root move onward. Capped
-/// at `MAX_LINE_EXTENSIONS` so that a chain of checks (or checks stacked
-/// with singular extensions) can't keep handing out un-shrunk depth
-/// indefinitely -- see the comment on `MAX_LINE_EXTENSIONS` in mod.rs.
+const MATE_BOUND: i32 = MATE_SCORE - 1000;
+/// Static eval of a node in check.
+const NO_EVAL: i32 = i32::MIN;
+
+fn history_bonus(depth: i32) -> i32 {
+    (170 * depth - 90).min(1700)
+}
+
+/// Fail-soft principal variation search. `excluded` is the move to skip when
+/// testing whether the TT move is singular, otherwise `Move::NULL`.
 pub(crate) fn negamax(
     pos: &mut Position,
     state: &mut SearchState,
     mut depth: i32,
     mut alpha: i32,
     mut beta: i32,
-    ply: i32,
-    prev_move: Move,
+    ply: usize,
+    cut_node: bool,
     excluded: Move,
-    mut ext: i32,
 ) -> i32 {
-    state.local.nodes += 1;
-    if state.time_up() {
-        return evaluate(pos, None);
-    }
+    let root = ply == 0;
+    let is_pv = beta - alpha > 1;
 
-    let orig_alpha = alpha;
-
-    // Leaves go straight to quiescence, which does its own terminal checks
-    // and move generation.
     if depth <= 0 {
-        return quiescence(pos, state, alpha, beta, QUIESCENCE_MAX_PLY, true, ply);
+        return quiescence(pos, state, alpha, beta, ply);
     }
 
-    if let Some(s) = draw_score(pos, state) {
-        return s;
+    state.local.nodes += 1;
+    state.local.pv_len[ply] = 0;
+    if state.time_up() {
+        return 0;
     }
 
-    // Hard ply ceiling: check extensions and singular extensions can both
-    // keep `depth` from shrinking to zero along a sufficiently forcing
-    // line, so `ply` itself is the only thing guaranteed to grow every
-    // recursive call. Bailing out one ply before the killers-table bound
-    // avoids an out-of-bounds panic that -- under this crate's
-    // `panic = "abort"` release profile -- would kill the whole process
-    // with no unwinding, looking exactly like a hang from the UCI client's
-    // side.
-    if ply as usize >= MAX_PLY - 1 {
-        return evaluate(pos, None);
+    if !root {
+        if let Some(s) = draw_score(pos, state) {
+            return s;
+        }
+        if ply >= MAX_PLY - 2 {
+            return static_eval(pos);
+        }
+        // Mate distance pruning
+        alpha = alpha.max(-MATE_SCORE + ply as i32);
+        beta = beta.min(MATE_SCORE - ply as i32 - 1);
+        if alpha >= beta {
+            return alpha;
+        }
     }
 
-    let mut tt_move = Move::NULL;
-    let mut tt_score_for_singular: i32 = 0;
-    let tt_probe_result = state.shared.probe(pos.zobrist_key);
-    if let Some(entry) = tt_probe_result {
-        tt_move = entry.best_move;
-        let adjusted_score = score_from_tt(entry.score, ply);
-        tt_score_for_singular = adjusted_score;
-        // Singular-extension verification skips excluded `tt_move`.
-        if excluded.is_null() && entry.depth >= depth {
-            match entry.bound {
-                Bound::Exact => return adjusted_score,
-                Bound::Lower => {
-                    if adjusted_score > alpha {
-                        alpha = adjusted_score;
-                    }
-                }
-                Bound::Upper => {
-                    if adjusted_score < beta {
-                        beta = adjusted_score;
-                    }
-                }
+    let singular_search = !excluded.is_null();
+    let tt = if singular_search { None } else { state.shared.probe(pos.zobrist_key) };
+    let tt_move = tt.map_or(0, |e| e.best_move);
+    let tt_score = tt.map_or(0, |e| score_from_tt(e.score, ply as i32));
+    if let Some(e) = tt {
+        let usable = match e.bound {
+            Bound::Exact => true,
+            Bound::Lower => tt_score >= beta,
+            Bound::Upper => tt_score <= alpha,
+        };
+        if !is_pv && e.depth >= depth && usable && pos.halfmove_clock < 90 {
+            return tt_score;
+        }
+    }
+
+    // In a singular search the caller's node data (stack, TT) is reused.
+    let singular_info = if singular_search { state.shared.probe(pos.zobrist_key) } else { None };
+    let in_check = is_in_check(pos, pos.side_to_move);
+    let raw_eval = if in_check {
+        0
+    } else {
+        tt.or(singular_info).map_or_else(|| static_eval(pos), |e| e.eval)
+    };
+    let eval = if in_check { NO_EVAL } else { state.local.history.corrected_eval(pos, raw_eval) };
+    state.local.stack[ply].static_eval = eval;
+    let improving = !in_check
+        && ply >= 2
+        && state.local.stack[ply - 2].static_eval != NO_EVAL
+        && eval > state.local.stack[ply - 2].static_eval;
+    state.local.stack[ply + 1].killers = [Move::NULL; 2];
+
+    if !is_pv && !in_check && !singular_search {
+        // The TT score is a better estimate than the static eval when its
+        // bound points the right way.
+        let mut estimate = eval;
+        if let Some(e) = tt {
+            let tighter = match e.bound {
+                Bound::Exact => true,
+                Bound::Lower => tt_score > eval,
+                Bound::Upper => tt_score < eval,
+            };
+            if tighter && tt_score.abs() < MATE_BOUND {
+                estimate = tt_score;
             }
-            if alpha >= beta {
-                return adjusted_score;
+        }
+
+        // Reverse futility pruning
+        if depth <= 8 && beta.abs() < MATE_BOUND && estimate - 80 * (depth - improving as i32) >= beta {
+            return (estimate + beta) / 2;
+        }
+
+        // Razoring
+        if depth <= 3 && estimate + 250 * depth < alpha {
+            let score = quiescence(pos, state, alpha, alpha + 1, ply);
+            if score <= alpha {
+                return score;
+            }
+        }
+
+        // Null move pruning
+        if depth >= 3
+            && estimate >= beta
+            && eval >= beta - 20 * depth + 150
+            && beta > -MATE_BOUND
+            && ply > 0
+            && state.local.stack[ply - 1].piece_to.is_some()
+            && pos.non_pawn_king_material(pos.side_to_move)
+        {
+            let r = 4 + depth / 3 + ((estimate - beta) / 200).min(3);
+            state.local.stack[ply].piece_to = None;
+            state.push_rep(pos.zobrist_key);
+            let halfmove = pos.halfmove_clock;
+            let prev_ep = pos.make_null_move();
+            // repetitions can't span a null move
+            pos.halfmove_clock = 0;
+            let score = -negamax(pos, state, depth - r, -beta, -beta + 1, ply + 1, !cut_node, Move::NULL);
+            pos.halfmove_clock = halfmove;
+            pos.unmake_null_move(prev_ep);
+            state.pop_rep();
+            if state.local.stopped {
+                return 0;
+            }
+            if score >= beta {
+                return if score >= MATE_BOUND { beta } else { score };
             }
         }
     }
 
-    // Move generation happens after the TT cutoff so cut nodes never pay for it.
-    let mut list = MoveList::new();
-    crate::movegen::generate_legal_moves(pos, &mut list);
-    if list.count == 0 {
-        return terminal_score(pos, state, ply, false).unwrap_or(0);
-    }
-
-    let in_check = is_in_check(pos, pos.side_to_move);
-    let is_pv = beta - alpha > 1;
-
-    // Per-node checking-squares table (see movegen.rs::CheckingSquares).
-    // Computed once here and reused by every gives_check() call below (the
-    // move loop and ProbCut) instead of each call redoing its own
-    // bitboard-copy-and-attack-lookup from scratch.
-    let check_ctx = compute_checking_squares(pos, pos.side_to_move);
-
-    // Internal iterative reduction: with no TT move to anchor ordering,
-    // search this node one ply shallower rather than paying full width for
-    // a weakly-ordered node.
-    if tt_move.is_null() && depth >= 4 && !in_check {
+    // Internal iterative reduction
+    if depth >= 4 && tt_move == 0 && !singular_search && (is_pv || cut_node) {
         depth -= 1;
     }
 
-    // Null-move pruning
-    if depth >= 3
-        && !in_check
-        && beta < MATE_SCORE - 1000
-        && pos.non_pawn_king_material(pos.side_to_move)
-    {
-        let prev_ep = pos.make_null_move();
-        let score = -negamax(pos, state, depth - 1 - 2, -beta, -beta + 1, ply + 1, Move::NULL, Move::NULL, ext);
-        pos.unmake_null_move(prev_ep);
-        if score >= beta {
-            return beta;
-        }
+    let mut list = MoveList::new();
+    generate_legal_moves(pos, &mut list);
+    if list.count == 0 {
+        return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
     }
 
-    // Singular extensions: verify `tt_move` is singular by searching same
-    // node without it, using a null window just below the TT score.
-    if excluded.is_null()
-        && !tt_move.is_null()
-        && depth >= 4
-        && !in_check
-        && beta.abs() < MATE_SCORE - 1000
-        && tt_probe_result.map_or(false, |e| e.depth >= depth - 3)
-    {
-        let singular_beta = tt_score_for_singular - 3 * depth;
-        let singular_depth = (depth / 2).max(1);
-        // Verification search doesn't consume an extension itself (it's not
-        // adding depth to any line yet) -- pass `ext` through unchanged.
-        let sing_score = negamax(
-            pos,
-            state,
-            singular_depth,
-            singular_beta - 1,
-            singular_beta,
-            ply,
-            prev_move,
-            tt_move,
-            ext,
-        );
-        // Singular extension budget capped (same shared per-line cap).
-        if sing_score < singular_beta && ext < MAX_LINE_EXTENSIONS {
-            depth += 1;
-            ext += 1;
-        }
-    }
+    let prev = [
+        if ply >= 1 { state.local.stack[ply - 1].piece_to } else { None },
+        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
+    ];
+    let killers = state.local.stack[ply].killers;
+    let mut picker = MovePicker::new(pos, list.as_slice(), tt_move, killers, &state.local.history, prev);
+    let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
-    // Static eval of the current node, reused by reverse-futility and
-    // frontier futility pruning below. Not computed while in check (a
-    // check-evasion static eval is meaningless / can't safely be used to
-    // prune since the position is inherently tactical).
-    let static_eval = if !in_check {
-        evaluate(pos, None)
-    } else {
-        0
-    };
-
-    // Reverse futility / static null-move pruning
-    if !in_check && !is_pv && depth <= 8 && beta.abs() < MATE_SCORE - 1000 {
-        let margin = 85 * depth;
-        if static_eval - margin >= beta {
-            return static_eval - margin;
-        }
-    }
-
-    let killers_snapshot = state.local.killers[ply as usize];
-    let countermove = if !prev_move.is_null() {
-        state.local.countermove[prev_move.from_sq() as usize][prev_move.to_sq() as usize]
-    } else {
-        Move::NULL
-    };
-    let mut orderer = MoveOrderer::new(pos, &list, tt_move, &killers_snapshot, countermove, &state.local.history, &check_ctx);
-
-    let mut best_score = -MATE_SCORE;
+    let orig_alpha = alpha;
+    let mut best = -MATE_SCORE + ply as i32;
     let mut best_move = Move::NULL;
+    let mut move_count: i32 = 0;
+    let mut quiets = [Move::NULL; 64];
+    let mut n_quiets = 0;
+    let mut captures = [Move::NULL; 32];
+    let mut n_captures = 0;
+    let mut skip_quiets = false;
 
-    while let Some((move_index, m)) = orderer.next_move(&mut list) {
-        // Singular-verification calls skip the move they're excluding.
-        if !excluded.is_null() && m == excluded {
+    while let Some(m) = picker.next() {
+        if m == excluded {
             continue;
         }
-
-        let is_quiet = !m.flag().is_capture();
-        // `gives_check` computed before gates; checking moves exempt
-        // from LMP/futility since they're forcing.
-        let gives_check = gives_check(pos, m, &check_ctx);
-
-        // Late move pruning
-        if !is_pv && !in_check && is_quiet && !gives_check && depth <= 8 {
-            let lmp_threshold = 4 + (depth * depth) as usize;
-            if move_index >= lmp_threshold {
-                continue;
-            }
+        if root && !state.local.root_moves.contains(&m) {
+            continue;
         }
+        let is_capture = m.flag().is_capture();
+        let is_quiet = !is_capture && !m.flag().is_promotion();
+        let checks = gives_check(pos, m, &check_ctx);
+        let history = if is_quiet { state.local.history.quiet(pos, m, prev) } else { state.local.history.capture(pos, m) };
 
-        // Futility pruning at frontier nodes
-        if !is_pv && !in_check && is_quiet && !gives_check && depth <= 8 && move_index > 0 {
-            let margin = 90 + 80 * depth;
-            if static_eval + margin <= alpha {
-                continue;
-            }
-        }
-
-        // SEE-based pruning for losing captures
-        if m.flag().is_capture() && !is_pv && depth <= 8 && !in_check && ply > 0 && move_index > 0 {
-            let see_margin = 10 * depth + 15;
-            let see_val = crate::movegen::see(pos, m);
-            if see_val < -see_margin {
-                continue;
-            }
-        }
-
-        // Bounded ProbCut insertion: early-cut noisy alternatives on
-        // non-PV nodes.
-        //
-        // ProbCut gate: exclude mate-range scores (`beta.abs() < MATE_SCORE - 1000`).
-        if !is_pv
-            && !in_check
-            && depth <= 8
-            && !is_quiet
-            && move_index > 0
-            && !tt_move.is_null()
-            && tt_move.flag().is_capture()
-            && beta.abs() < MATE_SCORE - 1000
-        {
-            let improving = if best_score > alpha { 1 } else { 0 };
-            let probcut_beta = beta + 254 - 85 * improving;
-            if static_eval >= probcut_beta {
-                let reduced_depth = (depth - ((static_eval - probcut_beta) / 319) as i32).max(1);
-                pos.make_move(m);
-                // `gives_check` is the value computed above the pruning
-                // gates, before this move was made -- no need to ask
-                // is_in_check() again now that it's already known.
-                let mut child_depth_reduced = reduced_depth - 1;
-                let mut probcut_ext = ext;
-                // Shared per-line extension budget for ProbCut check bump.
-                if gives_check && ext < MAX_LINE_EXTENSIONS {
-                    child_depth_reduced += 1;
-                    probcut_ext += 1;
+        // Shallow pruning, once we have at least one non-losing line
+        if !root && best > -MATE_BOUND && pos.non_pawn_king_material(pos.side_to_move) {
+            let lmr_depth = (depth - lmr(depth, move_count + 1)).max(0);
+            if is_quiet && !checks {
+                if skip_quiets {
+                    continue;
                 }
-                state.push_rep(pos.zobrist_key);
-                let probcut_score = -negamax(
-                    pos,
-                    state,
-                    child_depth_reduced,
-                    -beta - 1,
-                    -alpha,
-                    ply + 1,
-                    m,
-                    Move::NULL,
-                    probcut_ext,
-                );
-                state.pop_rep();
-                pos.unmake_move(m);
-                if probcut_score >= probcut_beta {
-                    let interpolated = ((probcut_score as f32) * 0.2695 + (beta as f32) * 0.7305) as i32;
-                    return interpolated;
+                // Late move pruning
+                if move_count >= (3 + depth * depth) / (2 - improving as i32) {
+                    skip_quiets = true;
+                    continue;
                 }
-                // Falls through to the normal full-depth path below if the
-                // reduced-depth score doesn't confirm the cut.
+                // Futility pruning
+                if !in_check && lmr_depth <= 8 && eval + 120 + 90 * lmr_depth <= alpha {
+                    skip_quiets = true;
+                    continue;
+                }
+                // History pruning
+                if lmr_depth <= 4 && history < -3500 * depth {
+                    continue;
+                }
+                if lmr_depth <= 8 && !see_ge(pos, m, -35 * lmr_depth * lmr_depth) {
+                    continue;
+                }
+            } else if depth <= 8 && !see_ge(pos, m, -90 * depth) {
+                continue;
             }
         }
 
+        // Extensions
+        let mut extension = 0;
+        if !root && (ply as i32) < 2 * state.local.root_depth {
+            if !singular_search
+                && depth >= 7
+                && m.0 as u16 == tt_move
+                && tt.map_or(false, |e| e.depth >= depth - 3 && e.bound != Bound::Upper)
+                && tt_score.abs() < MATE_BOUND
+            {
+                let singular_beta = tt_score - 2 * depth;
+                let score = negamax(pos, state, (depth - 1) / 2, singular_beta - 1, singular_beta, ply, cut_node, m);
+                if state.local.stopped {
+                    return 0;
+                }
+                if score < singular_beta {
+                    extension = 1;
+                    if !is_pv && score < singular_beta - 25 {
+                        extension = 2;
+                    }
+                } else if singular_beta >= beta {
+                    // Several moves beat beta: cut without searching them all.
+                    return singular_beta;
+                } else if tt_score >= beta {
+                    extension = -1;
+                }
+                // the verification search used this ply's PV slot
+                state.local.pv_len[ply] = 0;
+            } else if checks && see_ge(pos, m, 0) {
+                extension = 1;
+            }
+        }
+
+        move_count += 1;
+        let new_depth = depth - 1 + extension;
+        let nodes_before = state.local.nodes;
+
+        state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+        state.push_rep(pos.zobrist_key);
         pos.make_move(m);
         state.shared.tt.prefetch(pos.zobrist_key);
-        // Reusing the `gives_check` computed above the pruning gates --
-        // same move, same position, no need to ask is_in_check() again.
-        let mut child_depth = depth - 1;
-        let mut child_ext = ext;
-        // Check-extension budget capped per line (shared with singular/ProbCut).
-        if gives_check && ext < MAX_LINE_EXTENSIONS {
-            child_depth += 1;
-            child_ext += 1;
-        }
 
-        let mut score;
-        if move_index == 0 {
-            state.push_rep(pos.zobrist_key);
-            score = -negamax(pos, state, child_depth, -beta, -alpha, ply + 1, m, Move::NULL, child_ext);
-            state.pop_rep();
-        } else {
-            let mut reduced_depth = child_depth;
-            let do_lmr = is_quiet && !gives_check && depth >= 3 && move_index >= 3;
-            if do_lmr {
-                let reduction = if move_index >= 9 { 2 } else { 1 };
-                reduced_depth = (child_depth - reduction).max(1);
-            }
-
-            state.push_rep(pos.zobrist_key);
-            score = -negamax(pos, state, reduced_depth, -alpha - 1, -alpha, ply + 1, m, Move::NULL, child_ext);
-
-            if do_lmr && score > alpha {
-                score = -negamax(pos, state, child_depth, -alpha - 1, -alpha, ply + 1, m, Move::NULL, child_ext);
-                if score > alpha && score < beta {
-                    score = -negamax(pos, state, child_depth, -beta, -alpha, ply + 1, m, Move::NULL, child_ext);
+        let mut score = 0;
+        let mut full_window = is_pv && move_count == 1;
+        if !full_window {
+            // Late move reductions
+            let mut r = 0;
+            if depth >= 3 && move_count > 1 + root as i32 {
+                r = lmr(depth, move_count);
+                if is_quiet {
+                    r -= history / 8192;
+                    r += !improving as i32;
+                    if m == killers[0] || m == killers[1] {
+                        r -= 1;
+                    }
+                } else {
+                    r = r / 2 - history / 8192;
                 }
-            } else if !do_lmr && score > alpha && score < beta {
-                score = -negamax(pos, state, child_depth, -beta, -alpha, ply + 1, m, Move::NULL, child_ext);
+                if cut_node {
+                    r += 1;
+                }
+                if is_pv {
+                    r -= 1;
+                }
+                if checks || in_check {
+                    r -= 1;
+                }
+                r = r.clamp(0, (new_depth - 1).max(0));
             }
-            state.pop_rep();
+            score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, true, Move::NULL);
+            if r > 0 && score > alpha {
+                score = -negamax(pos, state, new_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
+            }
+            full_window = is_pv && score > alpha && (root || score < beta);
+        }
+        if full_window {
+            score = -negamax(pos, state, new_depth, -beta, -alpha, ply + 1, false, Move::NULL);
         }
 
         pos.unmake_move(m);
+        state.pop_rep();
+        if state.local.stopped {
+            return 0;
+        }
 
-        if score > best_score {
-            best_score = score;
-            best_move = m;
+        if root && (move_count == 1 || score > alpha) {
+            state.local.best_effort = state.local.nodes - nodes_before;
         }
-        if best_score > alpha {
-            alpha = best_score;
-        }
-        if alpha >= beta {
-            if is_quiet {
-                let killers = &mut state.local.killers[ply as usize];
-                if killers[0] != m {
-                    killers[1] = killers[0];
-                    killers[0] = m;
+
+        if score > best {
+            best = score;
+            if score > alpha {
+                best_move = m;
+                alpha = score;
+                if is_pv {
+                    state.local.update_pv(ply, m);
                 }
-                state.local.history[m.from_sq() as usize][m.to_sq() as usize] += depth * depth;
-                if !prev_move.is_null() {
-                    state.local.countermove[prev_move.from_sq() as usize][prev_move.to_sq() as usize] = m;
+                if root {
+                    state.local.root_best = m;
+                    state.local.root_score = score;
+                }
+                if score >= beta {
+                    break;
                 }
             }
-            break;
+        }
+
+        if m != best_move {
+            if is_quiet && n_quiets < quiets.len() {
+                quiets[n_quiets] = m;
+                n_quiets += 1;
+            } else if is_capture && n_captures < captures.len() {
+                captures[n_captures] = m;
+                n_captures += 1;
+            }
         }
     }
 
-    // If `best_score` is still -MATE_SCORE here, every move considered was
-    // the excluded move -- only possible inside a singular-verification
-    // call where tt_move turned out to be the position's only legal move.
-    // That's not a bug: it means the position is genuinely forced, so
-    // reporting a maximally-low score here (which makes the caller's
-    // `sing_score < singular_beta` check extend) is the correct answer.
-    let bound = if best_score <= orig_alpha {
-        Bound::Upper
-    } else if best_score >= beta {
-        Bound::Lower
-    } else {
-        Bound::Exact
-    };
-
-    // Gate: singular-verification calls must not store to shared TT.
-    if excluded.is_null() {
-        state.shared.store(pos.zobrist_key, depth, score_to_tt(best_score, ply), bound, best_move);
+    if move_count == 0 {
+        // only the excluded move was legal
+        return alpha;
     }
 
-    best_score
+    if best >= beta {
+        let bonus = history_bonus(depth);
+        if !best_move.flag().is_capture() && !best_move.flag().is_promotion() {
+            let frame = &mut state.local.stack[ply];
+            if frame.killers[0] != best_move {
+                frame.killers[1] = frame.killers[0];
+                frame.killers[0] = best_move;
+            }
+            state.local.history.set_counter(prev[0], best_move);
+            state.local.history.update_quiet(pos, best_move, prev, bonus);
+            for &q in &quiets[..n_quiets] {
+                state.local.history.update_quiet(pos, q, prev, -bonus);
+            }
+        } else if best_move.flag().is_capture() {
+            state.local.history.update_capture(pos, best_move, bonus);
+        }
+        for &c in &captures[..n_captures] {
+            state.local.history.update_capture(pos, c, -bonus);
+        }
+    }
+
+    if !singular_search {
+        let bound = if best >= beta {
+            Bound::Lower
+        } else if best > orig_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        let quiet_best = best_move.is_null() || !best_move.flag().is_capture();
+        if !in_check
+            && quiet_best
+            && best.abs() < MATE_BOUND
+            && !(bound == Bound::Lower && best <= eval)
+            && !(bound == Bound::Upper && best >= eval)
+        {
+            state.local.history.update_correction(pos, best - eval, depth);
+        }
+        let stored_move = if best_move.is_null() { 0 } else { best_move.0 as u16 };
+        state.shared.store(pos.zobrist_key, depth, score_to_tt(best, ply as i32), raw_eval, bound, stored_move);
+    }
+
+    best
 }

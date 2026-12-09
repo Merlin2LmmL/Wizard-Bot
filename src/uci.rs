@@ -231,12 +231,13 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         // Leave a safety margin for GUI/pipe latency and never plan to use
         // more than a fraction of the clock, so low-time moves can't flag.
         const OVERHEAD_MS: f64 = 30.0;
-        let moves_left = movestogo.unwrap_or(25.0).clamp(1.0, 40.0);
-        let budget = time_left / moves_left + inc * 0.75;
-        let hard = budget.min(time_left * 0.4) - OVERHEAD_MS;
+        let moves_left = movestogo.unwrap_or(20.0).clamp(1.0, 30.0);
+        let base = time_left / moves_left + inc * 0.75;
+        let hard = (base * 3.0).min(time_left * 0.45) - OVERHEAD_MS;
         let hard = hard.max(5.0).min(HARD_CAP_MS);
-        // Don't start an iteration that can't realistically finish.
-        soft_deadline_ms = now + hard * 0.55;
+        // Normally stop around here; the search stretches or shrinks this
+        // depending on how settled the best move is.
+        soft_deadline_ms = now + (base * 0.65).min(hard);
         now + hard
     } else if max_depth < 32 {
         // Pure fixed-depth search: no clock.
