@@ -75,26 +75,21 @@ impl Network {
     /// `transformed_features` is the 1536-wide u8 output of the feature
     /// transformer's transform(). Returns the "positional" int32 score.
     pub fn propagate(&self, transformed_features: &[u8]) -> i32 {
-        let fc_0_out = self.fc_0.propagate(transformed_features); // len 16
+        let mut fc_0_out = [0i32; FC_0_OUTPUTS + 1];
+        self.fc_0.propagate_into(transformed_features, &mut fc_0_out);
 
-        // ac_sqr_0.propagate(fc_0_out, ac_sqr_0_out) over all 16 outputs.
-        let ac_sqr_0_out = layers::sqr_clipped_relu(&fc_0_out, WEIGHT_SCALE_BITS); // len 16
-        // ac_0.propagate(fc_0_out, ac_0_out) over all 16 outputs.
-        let ac_0_out = layers::clipped_relu(&fc_0_out, WEIGHT_SCALE_BITS); // len 16
+        // combined = [sqr_clipped_relu(fc_0_out[..15]), clipped_relu(fc_0_out[..15])];
+        // fc_0_out[15], the extra output, feeds the skip connection below.
+        let mut combined = [0u8; FC_0_OUTPUTS * 2];
+        layers::sqr_clipped_relu_into(&fc_0_out[..FC_0_OUTPUTS], WEIGHT_SCALE_BITS, &mut combined[..FC_0_OUTPUTS]);
+        layers::clipped_relu_into(&fc_0_out[..FC_0_OUTPUTS], WEIGHT_SCALE_BITS, &mut combined[FC_0_OUTPUTS..]);
 
-        // memcpy(ac_sqr_0_out + FC_0_OUTPUTS, ac_0_out, FC_0_OUTPUTS bytes):
-        // combined[0..FC_0_OUTPUTS)            = ac_sqr_0_out[0..FC_0_OUTPUTS)
-        // combined[FC_0_OUTPUTS..2*FC_0_OUTPUTS) = ac_0_out[0..FC_0_OUTPUTS)
-        // (fc_0_out[FC_0_OUTPUTS], the 16th/extra output, is deliberately
-        // excluded from this concatenation -- it feeds the skip connection
-        // below instead.)
-        let mut combined = vec![0u8; FC_0_OUTPUTS * 2];
-        combined[0..FC_0_OUTPUTS].copy_from_slice(&ac_sqr_0_out[0..FC_0_OUTPUTS]);
-        combined[FC_0_OUTPUTS..FC_0_OUTPUTS * 2].copy_from_slice(&ac_0_out[0..FC_0_OUTPUTS]);
-
-        let fc_1_out = self.fc_1.propagate(&combined); // len 32
-        let ac_1_out = layers::clipped_relu(&fc_1_out, WEIGHT_SCALE_BITS); // len 32
-        let fc_2_out = self.fc_2.propagate(&ac_1_out); // len 1
+        let mut fc_1_out = [0i32; FC_1_OUTPUTS];
+        self.fc_1.propagate_into(&combined, &mut fc_1_out);
+        let mut ac_1_out = [0u8; FC_1_OUTPUTS];
+        layers::clipped_relu_into(&fc_1_out, WEIGHT_SCALE_BITS, &mut ac_1_out);
+        let mut fc_2_out = [0i32; 1];
+        self.fc_2.propagate_into(&ac_1_out, &mut fc_2_out);
 
         // buffer.fc_0_out[FC_0_OUTPUTS] is such that 1.0 == 127*(1<<WeightScaleBits) in
         // quantized form, but we want 1.0 == 600*OutputScale.

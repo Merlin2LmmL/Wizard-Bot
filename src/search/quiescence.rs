@@ -70,40 +70,35 @@ pub(crate) fn quiescence(
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
     // Candidate moves: captures always; promotions and (optionally) quiet
-    // checks in the last 2 plies of the qsearch window.
-    let mut candidates: Vec<Move> = Vec::new();
+    // checks in the last 2 plies of the qsearch window. SEE is computed once
+    // per capture and used for both ordering and pruning.
+    let mut cands = [(Move::NULL, 0i32); MAX_MOVES];
+    let mut n = 0;
     for &m in list.as_slice() {
-        if m.flag().is_capture() || m.flag().is_promotion() {
-            candidates.push(m);
-        } else if allow_checks_this_ply {
-            // Use gives_check() with the precomputed table rather than
-            // make/unmake; answers same question without touching board.
-            let check_start = std::time::Instant::now();
-            let move_gives_check = gives_check(pos, m, &check_ctx);
-            state.local.time_in_check_detect_ns += check_start.elapsed().as_nanos() as u64;
-            if move_gives_check {
-                candidates.push(m);
-            }
+        let is_cap = m.flag().is_capture();
+        if is_cap || m.flag().is_promotion() {
+            let see_val = if is_cap && !m.flag().is_promotion() { crate::movegen::see(pos, m) } else { crate::movegen::see(pos, m).max(0) };
+            cands[n] = (m, see_val);
+            n += 1;
+        } else if allow_checks_this_ply && gives_check(pos, m, &check_ctx) {
+            cands[n] = (m, 0);
+            n += 1;
         }
     }
-    // Order by SEE (best exchange first) instead of raw victim value, so a
-    // "big victim" that's actually defended doesn't get tried before a
-    // smaller but genuinely winning capture.
-    let see_sort_start = std::time::Instant::now();
-    candidates.sort_by_key(|&m| -crate::movegen::see(pos, m));
-    state.local.time_in_see_ns += see_sort_start.elapsed().as_nanos() as u64;
 
     let mut best = stand_pat;
-    for m in candidates {
-        if !m.flag().is_promotion() && m.flag().is_capture() {
-            // SEE-based pruning: skip captures that lose material
-            // once already below alpha by more than a small margin.
-            let see_start = std::time::Instant::now();
-            let see_val = crate::movegen::see(pos, m);
-            state.local.time_in_see_ns += see_start.elapsed().as_nanos() as u64;
-            if stand_pat + see_val + 100 <= alpha {
-                continue;
+    for i in 0..n {
+        // Selection sort: best exchange first, without sorting the whole list.
+        let mut bi = i;
+        for j in (i + 1)..n {
+            if cands[j].1 > cands[bi].1 {
+                bi = j;
             }
+        }
+        cands.swap(i, bi);
+        let (m, see_val) = cands[i];
+        if !m.flag().is_promotion() && m.flag().is_capture() && stand_pat + see_val + 100 <= alpha {
+            continue;
         }
         let next_allow_checks = allow_checks_this_ply && m.flag().is_capture();
         state.push_rep(pos.zobrist_key);

@@ -2,7 +2,7 @@ use super::negamax::negamax;
 use super::ordering::score_move;
 use super::thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
 use super::tt::{Bound, SharedSearch};
-use super::{now_ms, GO_TOKEN, MAX_LINE_EXTENSIONS, STOP_FLAG};
+use super::{now_ms, GO_TOKEN, MAX_LINE_EXTENSIONS, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::{compute_checking_squares, generate_legal_moves};
 use crate::position::*;
@@ -116,7 +116,9 @@ pub fn iterative_deepening<F: FnMut(&str)>(
         if state.local.stopped || STOP_FLAG.load(Ordering::Relaxed) || go_token != GO_TOKEN.load(Ordering::Relaxed) {
             break;
         }
-        if now_ms() >= limits.deadline_ms {
+        let now = now_ms();
+        let soft = f64::from_bits(SOFT_DEADLINE_BITS.load(Ordering::Relaxed));
+        if now >= limits.deadline_ms || (depth > 1 && soft > 0.0 && now >= soft) {
             break;
         }
 

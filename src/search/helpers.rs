@@ -72,6 +72,15 @@ pub(crate) fn is_insufficient_material(pos: &Position) -> bool {
     false
 }
 
+/// Draw by insufficient material, fifty-move rule or repetition. Needs no
+/// move list, so callers can test it before generating moves.
+pub(crate) fn draw_score(pos: &Position, state: &SearchState) -> Option<i32> {
+    if is_insufficient_material(pos) || pos.halfmove_clock >= 100 || state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
+        return Some(0);
+    }
+    None
+}
+
 /// Terminal / draw score, or None if the position is not terminal/drawn
 /// (i.e. caller should call evaluate()).
 pub(crate) fn terminal_score(

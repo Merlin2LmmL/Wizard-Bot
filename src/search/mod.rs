@@ -29,10 +29,12 @@ pub use iterative_deepening::{iterative_deepening, RootResult};
 pub use thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
 pub use tt::{Bound, SharedSearch, TTEntry, TranspositionTable};
 
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 pub static GO_TOKEN: AtomicU32 = AtomicU32::new(0);
+/// f64 bits of the "don't start another iteration after this" time (0 = none).
+pub static SOFT_DEADLINE_BITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const QUIESCENCE_MAX_PLY: i32 = 6;
 pub(crate) const MAX_PLY: usize = 128;

@@ -1,4 +1,4 @@
-use super::helpers::{score_from_tt, score_to_tt, terminal_score};
+use super::helpers::{draw_score, score_from_tt, score_to_tt, terminal_score};
 use super::ordering::MoveOrderer;
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
@@ -38,15 +38,14 @@ pub(crate) fn negamax(
 
     let orig_alpha = alpha;
 
-    let mut list = MoveList::new();
-    crate::movegen::generate_legal_moves(pos, &mut list);
-
-    if let Some(s) = terminal_score(pos, state, ply, list.count > 0) {
-        return s;
-    }
-
+    // Leaves go straight to quiescence, which does its own terminal checks
+    // and move generation.
     if depth <= 0 {
         return quiescence(pos, state, alpha, beta, QUIESCENCE_MAX_PLY, true, ply);
+    }
+
+    if let Some(s) = draw_score(pos, state) {
+        return s;
     }
 
     // Hard ply ceiling: check extensions and singular extensions can both
@@ -58,14 +57,12 @@ pub(crate) fn negamax(
     // with no unwinding, looking exactly like a hang from the UCI client's
     // side.
     if ply as usize >= MAX_PLY - 1 {
-        return evaluate(pos, Some(&list));
+        return evaluate(pos, None);
     }
 
     let mut tt_move = Move::NULL;
     let mut tt_score_for_singular: i32 = 0;
-    let tt_probe_start = std::time::Instant::now();
     let tt_probe_result = state.shared.probe(pos.zobrist_key);
-    state.local.time_in_tt_probe_ns += tt_probe_start.elapsed().as_nanos() as u64;
     if let Some(entry) = tt_probe_result {
         tt_move = entry.best_move;
         let adjusted_score = score_from_tt(entry.score, ply);
@@ -89,6 +86,13 @@ pub(crate) fn negamax(
                 return adjusted_score;
             }
         }
+    }
+
+    // Move generation happens after the TT cutoff so cut nodes never pay for it.
+    let mut list = MoveList::new();
+    crate::movegen::generate_legal_moves(pos, &mut list);
+    if list.count == 0 {
+        return terminal_score(pos, state, ply, false).unwrap_or(0);
     }
 
     let in_check = is_in_check(pos, pos.side_to_move);
@@ -132,7 +136,6 @@ pub(crate) fn negamax(
     {
         let singular_beta = tt_score_for_singular - 3 * depth;
         let singular_depth = (depth / 2).max(1);
-        let singular_ext_start = std::time::Instant::now();
         // Verification search doesn't consume an extension itself (it's not
         // adding depth to any line yet) -- pass `ext` through unchanged.
         let sing_score = negamax(
@@ -146,7 +149,6 @@ pub(crate) fn negamax(
             tt_move,
             ext,
         );
-        state.local.time_in_singular_ext_ns += singular_ext_start.elapsed().as_nanos() as u64;
         // Singular extension budget capped (same shared per-line cap).
         if sing_score < singular_beta && ext < MAX_LINE_EXTENSIONS {
             depth += 1;
@@ -159,10 +161,7 @@ pub(crate) fn negamax(
     // check-evasion static eval is meaningless / can't safely be used to
     // prune since the position is inherently tactical).
     let static_eval = if !in_check {
-        let eval_start = std::time::Instant::now();
-        let val = evaluate(pos, Some(&list));
-        state.local.time_in_static_eval_ns += eval_start.elapsed().as_nanos() as u64;
-        val
+        evaluate(pos, None)
     } else {
         0
     };
@@ -251,7 +250,6 @@ pub(crate) fn negamax(
                     probcut_ext += 1;
                 }
                 state.push_rep(pos.zobrist_key);
-                let probcut_start = std::time::Instant::now();
                 let probcut_score = -negamax(
                     pos,
                     state,
@@ -263,7 +261,6 @@ pub(crate) fn negamax(
                     Move::NULL,
                     probcut_ext,
                 );
-                state.local.time_in_probcut_ns += probcut_start.elapsed().as_nanos() as u64;
                 state.pop_rep();
                 pos.unmake_move(m);
                 if probcut_score >= probcut_beta {
@@ -276,6 +273,7 @@ pub(crate) fn negamax(
         }
 
         pos.make_move(m);
+        state.shared.tt.prefetch(pos.zobrist_key);
         // Reusing the `gives_check` computed above the pruning gates --
         // same move, same position, no need to ask is_in_check() again.
         let mut child_depth = depth - 1;

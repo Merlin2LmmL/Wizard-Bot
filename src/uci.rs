@@ -1,5 +1,5 @@
 use crate::position::*;
-use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, STOP_FLAG};
+use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::book;
 use std::sync::atomic::Ordering;
 
@@ -157,6 +157,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     let mut btime_ms: Option<f64> = None;
     let mut winc_ms: Option<f64> = None;
     let mut binc_ms: Option<f64> = None;
+    let mut movestogo: Option<f64> = None;
 
     let tokens: Vec<&str> = parts.collect();
     let mut i = 0;
@@ -196,6 +197,12 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
                 }
                 i += 2;
             }
+            "movestogo" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                    movestogo = Some(v);
+                }
+                i += 2;
+            }
             "binc" => {
                 if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
                     binc_ms = Some(v);
@@ -210,27 +217,34 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
 
     const HARD_CAP_MS: f64 = 20.0 * 60.0 * 1000.0;
     let now = now_ms();
+    let (time_left, inc) = if state.pos.side_to_move == Color::White {
+        (wtime_ms.unwrap_or(0.0), winc_ms.unwrap_or(0.0))
+    } else {
+        (btime_ms.unwrap_or(0.0), binc_ms.unwrap_or(0.0))
+    };
+    let mut soft_deadline_ms = 0.0;
     let deadline_ms = if infinite {
         now + HARD_CAP_MS
     } else if let Some(mt) = movetime_ms {
         now + mt.min(HARD_CAP_MS)
-    } else if movetime_ms.is_none() && !infinite && max_depth == 32 {
-        // Fallback: use time controls only when movetime/infinite/depth not explicitly overriding.
-        let (time_left, inc) = if state.pos.side_to_move == Color::White {
-            (wtime_ms.unwrap_or(0.0), winc_ms.unwrap_or(0.0))
-        } else {
-            (btime_ms.unwrap_or(0.0), binc_ms.unwrap_or(0.0))
-        };
-        if time_left > 0.0 {
-            let budget = (time_left / 20.0) + (inc * 0.8) - 50.0;
-            let budget = budget.max(50.0).min(HARD_CAP_MS);
-            now + budget
-        } else {
-            now + 8000.0_f64.min(HARD_CAP_MS)
-        }
+    } else if time_left > 0.0 {
+        // Leave a safety margin for GUI/pipe latency and never plan to use
+        // more than a fraction of the clock, so low-time moves can't flag.
+        const OVERHEAD_MS: f64 = 30.0;
+        let moves_left = movestogo.unwrap_or(25.0).clamp(1.0, 40.0);
+        let budget = time_left / moves_left + inc * 0.75;
+        let hard = budget.min(time_left * 0.4) - OVERHEAD_MS;
+        let hard = hard.max(5.0).min(HARD_CAP_MS);
+        // Don't start an iteration that can't realistically finish.
+        soft_deadline_ms = now + hard * 0.55;
+        now + hard
+    } else if max_depth < 32 {
+        // Pure fixed-depth search: no clock.
+        now + HARD_CAP_MS
     } else {
         now + 8000.0_f64.min(HARD_CAP_MS)
     };
+    SOFT_DEADLINE_BITS.store(soft_deadline_ms.to_bits(), Ordering::Relaxed);
 
     // Opening book: bypass search entirely.
     if book::should_probe_book(&state.pos) {
