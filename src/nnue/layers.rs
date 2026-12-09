@@ -98,32 +98,25 @@ impl AffineLayer {
     ///   std::int32_t sum = biases[i];
     ///   for (j in 0..InputDimensions) sum += weights[offset + j] * input[j];
     ///   output[i] = sum;
-    pub fn propagate(&self, input: &[u8]) -> Vec<i32> {
+    pub fn propagate_into(&self, input: &[u8], output: &mut [i32]) {
         debug_assert_eq!(input.len(), self.input_dimensions);
-        let mut output = vec![0i32; self.output_dimensions];
         for i in 0..self.output_dimensions {
             let offset = i * self.padded_input_dimensions;
-            let mut sum: i32 = self.biases[i];
-            for j in 0..self.input_dimensions {
-                sum = sum.wrapping_add((self.weights[offset + j] as i32) * (input[j] as i32));
-            }
-            output[i] = sum;
+            let row = &self.weights[offset..offset + self.input_dimensions];
+            let dot: i32 = row.iter().zip(input).map(|(&w, &x)| w as i32 * x as i32).sum();
+            output[i] = self.biases[i].wrapping_add(dot);
         }
-        output
     }
 }
 
 /// ClippedReLU::propagate scalar tail.
 /// Stockfish/src/nnue/layers/clipped_relu.h:169-172:
 ///   output[i] = clamp(input[i] >> WeightScaleBits, 0, 127) as uint8
-pub fn clipped_relu(input: &[i32], weight_scale_bits: u32) -> Vec<u8> {
-    input
-        .iter()
-        .map(|&v| {
-            let shifted = v >> weight_scale_bits; // arithmetic shift, matches C++ on negative ints
-            shifted.clamp(0, 127) as u8
-        })
-        .collect()
+pub fn clipped_relu_into(input: &[i32], weight_scale_bits: u32, output: &mut [u8]) {
+    for (o, &v) in output.iter_mut().zip(input) {
+        // arithmetic shift, matches C++ on negative ints
+        *o = (v >> weight_scale_bits).clamp(0, 127) as u8;
+    }
 }
 
 /// SqrClippedReLU::propagate scalar tail.
@@ -132,18 +125,14 @@ pub fn clipped_relu(input: &[i32], weight_scale_bits: u32) -> Vec<u8> {
 /// NOTE: the division by 128 happens BEFORE the clamp in the original
 /// (`std::min(127ll, X / 128)`), not after -- order matters since it's
 /// integer division, so we must match it exactly.
-pub fn sqr_clipped_relu(input: &[i32], weight_scale_bits: u32) -> Vec<u8> {
-    input
-        .iter()
-        .map(|&v| {
-            let v64 = v as i64;
-            let squared = v64.wrapping_mul(v64);
-            let shifted = squared >> (2 * weight_scale_bits);
-            let divided = shifted / 128; // C++ integer division truncates toward zero; shifted >= 0 here
-            let clamped = divided.clamp(0, 127);
-            clamped as u8
-        })
-        .collect()
+pub fn sqr_clipped_relu_into(input: &[i32], weight_scale_bits: u32, output: &mut [u8]) {
+    for (o, &v) in output.iter_mut().zip(input) {
+        let v64 = v as i64;
+        let squared = v64.wrapping_mul(v64);
+        let shifted = squared >> (2 * weight_scale_bits);
+        // shifted >= 0 here, so this truncates the same way C++ does
+        *o = (shifted / 128).clamp(0, 127) as u8;
+    }
 }
 
 /// ClippedReLU::get_hash_value, Stockfish/src/nnue/layers/clipped_relu.h:45-49
