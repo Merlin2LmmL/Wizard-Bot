@@ -9,6 +9,7 @@
 //! - `iterative_deepening` - iterative deepening, aspiration, time use, Lazy SMP
 
 mod helpers;
+pub mod params;
 mod iterative_deepening;
 mod negamax;
 mod ordering;
@@ -31,6 +32,17 @@ pub static SOFT_DEADLINE_BITS: AtomicU64 = AtomicU64::new(0);
 /// Tells Lazy SMP helper threads that the main thread has finished.
 pub(crate) static HELPER_STOP: AtomicBool = AtomicBool::new(false);
 
+/// Transposition table size in MB (UCI option Hash).
+#[cfg(target_arch = "wasm32")]
+pub static HASH_MB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64);
+#[cfg(not(target_arch = "wasm32"))]
+pub static HASH_MB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(256);
+/// Contempt in centipawns (UCI option Contempt): how much the engine dislikes
+/// drawing by repetition or the fifty-move rule.
+pub static CONTEMPT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Search threads (UCI option Threads); 0 means one per core.
+pub static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) const MAX_PLY: usize = 128;
 pub(crate) const MAX_MATE_PLY: i32 = 1000;
 
@@ -41,7 +53,7 @@ pub(crate) fn lmr(depth: i32, move_count: i32) -> i32 {
         let mut t = [[0u8; 64]; 64];
         for d in 1..64 {
             for m in 1..64 {
-                t[d][m] = (0.8 + (d as f64).ln() * (m as f64).ln() / 2.4) as u8;
+                t[d][m] = (params::LMR_BASE.get() as f64 / 100.0 + (d as f64).ln() * (m as f64).ln() / (params::LMR_DIV.get() as f64 / 100.0)) as u8;
             }
         }
         t

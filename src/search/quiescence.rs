@@ -1,10 +1,11 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::MovePicker;
+use super::ordering::{MovePicker, PREV_PLIES};
+use super::params::QS_FUT;
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
 use crate::eval::MATE_SCORE;
-use crate::movegen::{generate_legal_moves, is_in_check, see_ge};
+use crate::movegen::{generate_legal_captures, generate_legal_moves, is_in_check, see_ge};
 use crate::position::*;
 
 /// Resolves captures (and check evasions) so the static eval is only taken in
@@ -38,9 +39,13 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
 
     let in_check = is_in_check(pos, pos.side_to_move);
     let mut list = MoveList::new();
-    generate_legal_moves(pos, &mut list);
-    if list.count == 0 {
-        return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
+    if in_check {
+        generate_legal_moves(pos, &mut list);
+        if list.count == 0 {
+            return -MATE_SCORE + ply as i32;
+        }
+    } else {
+        generate_legal_captures(pos, &mut list);
     }
 
     let mut best;
@@ -72,21 +77,15 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     }
 
     // Out of check only captures and queen promotions are worth looking at.
-    let mut moves = [Move::NULL; MAX_MOVES];
-    let mut n = 0;
-    for &m in list.as_slice() {
-        if in_check || m.flag().is_capture() || m.flag() == MoveFlag::PromoQ {
-            moves[n] = m;
-            n += 1;
-        }
-    }
+    let moves = list.as_mut_slice();
+    let n = moves.len();
     let tt_move = tt.map_or(0, |e| e.best_move);
-    let mut picker = MovePicker::new(pos, &moves[..n], tt_move, [Move::NULL; 2], &state.local.history, [None; 2]);
+    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES]);
 
-    let futility_base = best + 150;
+    let futility_base = best + QS_FUT.get();
     let mut best_move = 0u16;
     let mut searched = 0;
-    while let Some(m) = picker.next() {
+    while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
             if !see_ge(pos, m, 0) {
                 continue;

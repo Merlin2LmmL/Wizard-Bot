@@ -1,5 +1,6 @@
 use crate::bitboard::*;
 use crate::zobrist;
+use std::mem::MaybeUninit;
 use crate::nnue::stack::NnueStack;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,7 +193,7 @@ impl Move {
 pub const MAX_MOVES: usize = 218;
 
 pub struct MoveList {
-    pub moves: [Move; MAX_MOVES],
+    moves: [MaybeUninit<Move>; MAX_MOVES],
     pub count: usize,
 }
 
@@ -200,22 +201,24 @@ impl MoveList {
     #[inline(always)]
     pub fn new() -> Self {
         MoveList {
-            moves: [Move::NULL; MAX_MOVES],
+            moves: [MaybeUninit::uninit(); MAX_MOVES],
             count: 0,
         }
     }
     #[inline(always)]
     pub fn push(&mut self, m: Move) {
-        self.moves[self.count] = m;
+        self.moves[self.count] = MaybeUninit::new(m);
         self.count += 1;
     }
     #[inline(always)]
     pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.count]
+        // SAFETY: the first `count` entries were written by push.
+        unsafe { std::slice::from_raw_parts(self.moves.as_ptr() as *const Move, self.count) }
     }
     #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.count]
+        // SAFETY: as in as_slice.
+        unsafe { std::slice::from_raw_parts_mut(self.moves.as_mut_ptr() as *mut Move, self.count) }
     }
 }
 

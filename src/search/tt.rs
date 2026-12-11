@@ -71,6 +71,25 @@ const TT_BUCKET_SIZE: usize = 4;
 #[repr(align(64))]
 struct Bucket([Slot; TT_BUCKET_SIZE]);
 
+/// Asks the kernel to back the table with 2 MB pages: probes are random
+/// accesses, so with 4 KB pages most of them also miss the TLB.
+#[cfg(target_os = "linux")]
+fn use_huge_pages(addr: usize, len: usize) {
+    extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    const MADV_HUGEPAGE: i32 = 14;
+    const HUGE: usize = 2 << 20;
+    let start = (addr + HUGE - 1) & !(HUGE - 1);
+    let end = (addr + len) & !(HUGE - 1);
+    if end > start {
+        unsafe { madvise(start as *mut std::ffi::c_void, end - start, MADV_HUGEPAGE) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn use_huge_pages(_addr: usize, _len: usize) {}
+
 pub struct TranspositionTable {
     buckets: Vec<Bucket>,
     mask: usize,
@@ -83,6 +102,7 @@ impl TranspositionTable {
         let mut bucket_count = (mb * 1024 * 1024 / bucket_bytes).next_power_of_two();
         bucket_count = bucket_count.max(1 << 12);
         let mut buckets = Vec::with_capacity(bucket_count);
+        use_huge_pages(buckets.as_mut_ptr() as usize, bucket_count * bucket_bytes);
         buckets.resize_with(bucket_count, || {
             Bucket(std::array::from_fn(|_| Slot { check: AtomicU64::new(0), data: AtomicU64::new(EMPTY_DATA) }))
         });

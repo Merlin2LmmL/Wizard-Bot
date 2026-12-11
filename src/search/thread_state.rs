@@ -17,6 +17,8 @@ pub struct Frame {
     /// continuation history. None after a null move.
     pub piece_to: Option<usize>,
     pub killers: [Move; 2],
+    /// The quiet move made from this ply, NULL for anything else.
+    pub last_move: Move,
 }
 
 pub struct ThreadLocalSearch {
@@ -32,6 +34,8 @@ pub struct ThreadLocalSearch {
     pub root_best: Move,
     pub root_score: i32,
     pub root_depth: i32,
+    /// Side to move at the root (0/1), for contempt.
+    pub root_stm: usize,
     /// Nodes spent on the current best root move, for time management.
     pub best_effort: u64,
     pub nodes: u64,
@@ -45,7 +49,7 @@ impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
             history: History::new(),
-            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2] }; MAX_PLY + 4],
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL }; MAX_PLY + 4],
             pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),
@@ -54,6 +58,7 @@ impl ThreadLocalSearch {
             root_best: Move::NULL,
             root_score: 0,
             root_depth: 0,
+            root_stm: 0,
             best_effort: 0,
             nodes: 0,
             go_token: 0,
@@ -82,7 +87,7 @@ pub struct SearchState {
 impl SearchState {
     pub fn new() -> Self {
         SearchState {
-            shared: SharedSearch::new(64),
+            shared: SharedSearch::new(super::HASH_MB.load(Ordering::Relaxed)),
             local: ThreadLocalSearch::new(),
         }
     }

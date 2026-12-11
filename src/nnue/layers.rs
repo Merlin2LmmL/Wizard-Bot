@@ -26,6 +26,9 @@ pub const fn ceil_to_multiple(n: usize, base: usize) -> usize {
 /// Stockfish/src/nnue/nnue_common.h:77
 pub const MAX_SIMD_WIDTH: usize = 32;
 
+/// Output count of the layer that uses the sparse path.
+const SPARSE_OUTPUTS: usize = 16;
+
 /// A fully-connected (affine) layer with InputDimensions -> OutputDimensions,
 /// generic over both the AffineTransform "small input" specialization and
 /// AffineTransformSparseInput, since -- as noted above -- both reduce to the
@@ -49,6 +52,9 @@ pub struct AffineLayer {
     pub padded_input_dimensions: usize,
     pub biases: Vec<i32>,
     pub weights: Vec<i8>, // [output_dimensions * padded_input_dimensions]
+    /// The weights regrouped by block of four inputs, so a block that is all
+    /// zero can be skipped. Only built for the large first layer.
+    sparse_weights: Vec<i8>,
 }
 
 impl AffineLayer {
@@ -60,6 +66,7 @@ impl AffineLayer {
             padded_input_dimensions,
             biases: vec![0; output_dimensions],
             weights: vec![0; output_dimensions * padded_input_dimensions],
+            sparse_weights: Vec::new(),
         }
     }
 
@@ -91,7 +98,23 @@ impl AffineLayer {
         for w in self.weights.iter_mut() {
             *w = r.read_i8_le()?;
         }
+        if self.input_dimensions >= 512 && self.output_dimensions == SPARSE_OUTPUTS {
+            self.build_sparse_weights();
+        }
         Ok(())
+    }
+
+    fn build_sparse_weights(&mut self) {
+        let blocks = self.input_dimensions / 4;
+        self.sparse_weights = vec![0; blocks * SPARSE_OUTPUTS * 4];
+        for block in 0..blocks {
+            for out in 0..SPARSE_OUTPUTS {
+                for k in 0..4 {
+                    self.sparse_weights[(block * SPARSE_OUTPUTS + out) * 4 + k] =
+                        self.weights[out * self.padded_input_dimensions + block * 4 + k];
+                }
+            }
+        }
     }
 
     /// affine_transform_non_ssse3, Stockfish/src/nnue/layers/affine_transform.h:147-153:
@@ -99,9 +122,14 @@ impl AffineLayer {
     ///   for (j in 0..InputDimensions) sum += weights[offset + j] * input[j];
     ///   output[i] = sum;
     pub fn propagate_into(&self, input: &[u8], output: &mut [i32]) {
-        debug_assert_eq!(input.len(), self.input_dimensions);
+        debug_assert!(input.len() >= self.input_dimensions);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        if self.input_dimensions % 32 == 0 && self.output_dimensions % 4 == 0 {
+        if !self.sparse_weights.is_empty() {
+            unsafe { self.propagate_sparse_avx2(input, output) };
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if input.len() == self.padded_input_dimensions && self.output_dimensions % 4 == 0 {
             unsafe { self.propagate_avx2(input, output) };
             return;
         }
@@ -115,6 +143,52 @@ impl AffineLayer {
 }
 
 impl AffineLayer {
+    /// Most of the transformed features are zero, so only add up the blocks
+    /// of four inputs that aren't.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn propagate_sparse_avx2(&self, input: &[u8], output: &mut [i32]) {
+        use std::arch::x86_64::*;
+        assert!(input.len() >= self.input_dimensions && output.len() >= SPARSE_OUTPUTS);
+        let ones = _mm256_set1_epi16(1);
+        let mut lo = _mm256_loadu_si256(self.biases.as_ptr() as *const __m256i);
+        let mut hi = _mm256_loadu_si256(self.biases.as_ptr().add(8) as *const __m256i);
+        // a second set of sums keeps two blocks in flight at once
+        let mut lo2 = _mm256_setzero_si256();
+        let mut hi2 = _mm256_setzero_si256();
+        for j in (0..self.input_dimensions).step_by(32) {
+            let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
+            // inputs are at most 127, so a block is non-zero iff it's positive as i32
+            let positive = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
+            let mut mask = _mm256_movemask_ps(_mm256_castsi256_ps(positive)) as u32;
+            while mask != 0 {
+                let block = j / 4 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let four = std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32);
+                let x = _mm256_set1_epi32(four);
+                let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
+                let w_lo = _mm256_loadu_si256(w as *const __m256i);
+                let w_hi = _mm256_loadu_si256(w.add(32) as *const __m256i);
+                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_lo), ones));
+                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_hi), ones));
+                if mask == 0 {
+                    break;
+                }
+                let block = j / 4 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let four = std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32);
+                let x = _mm256_set1_epi32(four);
+                let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
+                let w_lo = _mm256_loadu_si256(w as *const __m256i);
+                let w_hi = _mm256_loadu_si256(w.add(32) as *const __m256i);
+                lo2 = _mm256_add_epi32(lo2, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_lo), ones));
+                hi2 = _mm256_add_epi32(hi2, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_hi), ones));
+            }
+        }
+        _mm256_storeu_si256(output.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(lo, lo2));
+        _mm256_storeu_si256(output.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(hi, hi2));
+    }
+
     /// Four output rows at a time. Inputs are at most 127, so the i16
     /// pairwise sums of maddubs can't saturate.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -127,7 +201,7 @@ impl AffineLayer {
         let stride = self.padded_input_dimensions;
         for i in (0..self.output_dimensions).step_by(4) {
             let mut sums = [_mm256_setzero_si256(); 4];
-            for j in (0..self.input_dimensions).step_by(32) {
+            for j in (0..stride).step_by(32) {
                 let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
                 for (k, sum) in sums.iter_mut().enumerate() {
                     let w = _mm256_loadu_si256(self.weights.as_ptr().add((i + k) * stride + j) as *const __m256i);

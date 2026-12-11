@@ -59,9 +59,13 @@ pub fn iterative_deepening<F: FnMut(&str)>(
     {
         use super::HELPER_STOP;
         HELPER_STOP.store(false, Ordering::SeqCst);
-        let helpers = std::thread::available_parallelism().map_or(1, |n| n.get()) - 1;
+        let threads = match super::THREADS.load(Ordering::Relaxed) {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        };
+        let helpers = threads - 1;
         return std::thread::scope(|scope| {
-            for _ in 0..helpers {
+            for idx in 1..=helpers {
                 let mut helper = SearchState { shared: state.shared.clone(), local: super::ThreadLocalSearch::new() };
                 helper.local.helper = true;
                 helper.local.go_token = go_token;
@@ -72,22 +76,29 @@ pub fn iterative_deepening<F: FnMut(&str)>(
                 let mut helper_pos = pos.clone();
                 let max_depth = limits.max_depth;
                 scope.spawn(move || {
-                    deepen(&mut helper_pos, &mut helper, max_depth, |_| {});
+                    deepen(&mut helper_pos, &mut helper, max_depth, idx, |_| {});
                     helper.shared.nodes_aggregate.fetch_add(helper.local.nodes, Ordering::Relaxed);
                 });
             }
-            let best = deepen(pos, state, limits.max_depth, send);
+            let best = deepen(pos, state, limits.max_depth, 0, send);
             HELPER_STOP.store(true, Ordering::SeqCst);
             best
         });
     }
 
     #[allow(unreachable_code)]
-    deepen(pos, state, limits.max_depth, send)
+    deepen(pos, state, limits.max_depth, 0, send)
 }
 
-fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth: i32, mut send: F) -> Move {
+/// Helper threads skip some depths so they don't all search the same thing
+/// (the pattern Stockfish uses): which depths a thread leaves out is
+/// decided by its index.
+const SKIP_SIZE: [i32; 20] = [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+const SKIP_PHASE: [i32; 20] = [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7];
+
+fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth: i32, thread_idx: usize, mut send: F) -> Move {
     let start = now_ms();
+    state.local.root_stm = pos.side_to_move.idx();
     let soft = f64::from_bits(SOFT_DEADLINE_BITS.load(Ordering::Relaxed));
     let mut best_move = state.local.root_moves[0];
     if state.local.deadline_ms < start {
@@ -100,10 +111,16 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         if depth > 1 && (STOP_FLAG.load(Ordering::Relaxed) || state.local.go_token != GO_TOKEN.load(Ordering::Relaxed)) {
             break;
         }
+        if thread_idx > 0 {
+            let i = (thread_idx - 1) % 20;
+            if ((depth + SKIP_PHASE[i]) / SKIP_SIZE[i]) % 2 != 0 {
+                continue;
+            }
+        }
         state.local.root_depth = depth;
         let nodes_before = state.local.nodes;
 
-        let mut delta = 18;
+        let mut delta = super::params::ASP_DELTA.get();
         let (mut alpha, mut beta) = if depth >= 5 {
             ((score - delta).max(-MATE_SCORE), (score + delta).min(MATE_SCORE))
         } else {
