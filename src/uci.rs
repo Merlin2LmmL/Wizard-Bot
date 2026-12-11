@@ -1,5 +1,5 @@
 use crate::position::*;
-use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, SOFT_DEADLINE_BITS, STOP_FLAG};
+use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
 use crate::book;
 use std::sync::atomic::Ordering;
 
@@ -53,6 +53,12 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
         "uci" => {
             send("id name WizardBot");
             send("id author Merlin2LmmL");
+            send("option name Hash type spin default 256 min 1 max 32768");
+            send("option name Threads type spin default 0 min 0 max 512");
+            send("option name Contempt type spin default 0 min 0 max 200");
+            for &(name, _, default, min, max) in crate::search::params::ALL {
+                send(&format!("option name {name} type spin default {default} min {min} max {max}"));
+            }
             send("uciok");
             #[cfg(target_arch = "wasm32")]
             let threading_str = "false";
@@ -87,11 +93,30 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
             // no-op, matches original
         }
         _ if cmd.starts_with("setoption") || line.starts_with("setoption") => {
-            // no-op
+            handle_setoption(state, line);
         }
         _ => {
             // unknown line: ignore
         }
+    }
+}
+
+/// `setoption name <Name> value <V>`; only Hash and Threads are used.
+fn handle_setoption(state: &mut EngineState, line: &str) {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let name = words.iter().position(|&w| w == "name").map(|i| words[i + 1..].iter().take_while(|&&w| w != "value").copied().collect::<Vec<_>>().join(" "));
+    let value = words.iter().position(|&w| w == "value").and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+    match (name.as_deref().map(str::to_ascii_lowercase).as_deref(), value) {
+        (Some("hash"), Some(mb)) => {
+            HASH_MB.store(mb.max(1), Ordering::Relaxed);
+            state.search = SearchState::new();
+        }
+        (Some("threads"), Some(n)) => THREADS.store(n, Ordering::Relaxed),
+        (Some("contempt"), Some(c)) => crate::search::CONTEMPT.store(c as i32, Ordering::Relaxed),
+        (Some(name), Some(v)) => {
+            crate::search::params::set(name, v as i32);
+        }
+        _ => {}
     }
 }
 

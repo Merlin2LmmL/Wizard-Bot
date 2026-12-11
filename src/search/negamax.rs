@@ -3,9 +3,10 @@ use super::ordering::{piece_to, MovePicker};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
+use super::params::*;
 use super::{lmr, static_eval, MAX_PLY};
 use crate::eval::MATE_SCORE;
-use crate::movegen::{compute_checking_squares, generate_legal_moves, gives_check, is_in_check, see_ge};
+use crate::movegen::{compute_checking_squares, generate_legal_captures, generate_legal_moves, gives_check, is_in_check, see_ge};
 use crate::position::*;
 
 const MATE_BOUND: i32 = MATE_SCORE - 1000;
@@ -13,7 +14,7 @@ const MATE_BOUND: i32 = MATE_SCORE - 1000;
 const NO_EVAL: i32 = i32::MIN;
 
 fn history_bonus(depth: i32) -> i32 {
-    (170 * depth - 90).min(1700)
+    (HIST_BONUS_MUL.get() * depth - HIST_BONUS_SUB.get()).min(HIST_BONUS_MAX.get())
 }
 
 /// Fail-soft principal variation search. `excluded` is the move to skip when
@@ -86,6 +87,15 @@ pub(crate) fn negamax(
         && state.local.stack[ply - 2].static_eval != NO_EVAL
         && eval > state.local.stack[ply - 2].static_eval;
     state.local.stack[ply + 1].killers = [Move::NULL; 2];
+    // If our eval is far from what the opponent expected after their quiet
+    // move, that move was better or worse than it looked.
+    if !in_check && !singular_search && ply >= 1 {
+        let before = state.local.stack[ply - 1];
+        if !before.last_move.is_null() && before.static_eval != NO_EVAL {
+            let bonus = (-EVALHIST_MUL.get() * (before.static_eval + eval) / 4).clamp(-EVALHIST_MAX.get(), EVALHIST_MAX.get());
+            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, bonus);
+        }
+    }
 
     if !is_pv && !in_check && !singular_search {
         // The TT score is a better estimate than the static eval when its
@@ -103,12 +113,12 @@ pub(crate) fn negamax(
         }
 
         // Reverse futility pruning
-        if depth <= 8 && beta.abs() < MATE_BOUND && estimate - 80 * (depth - improving as i32) >= beta {
+        if depth <= 8 && beta.abs() < MATE_BOUND && estimate - RFP_MARGIN.get() * (depth - improving as i32) >= beta {
             return (estimate + beta) / 2;
         }
 
         // Razoring
-        if depth <= 3 && estimate + 250 * depth < alpha {
+        if depth <= 3 && estimate + RAZOR_MARGIN.get() * depth < alpha {
             let score = quiescence(pos, state, alpha, alpha + 1, ply);
             if score <= alpha {
                 return score;
@@ -118,14 +128,15 @@ pub(crate) fn negamax(
         // Null move pruning
         if depth >= 3
             && estimate >= beta
-            && eval >= beta - 20 * depth + 150
+            && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
             && beta > -MATE_BOUND
             && ply > 0
             && state.local.stack[ply - 1].piece_to.is_some()
             && pos.non_pawn_king_material(pos.side_to_move)
         {
-            let r = 4 + depth / 3 + ((estimate - beta) / 200).min(3);
+            let r = NMP_BASE.get() + depth / NMP_DEPTH_DIV.get() + ((estimate - beta) / NMP_EVAL_DIV.get()).min(3);
             state.local.stack[ply].piece_to = None;
+            state.local.stack[ply].last_move = Move::NULL;
             state.push_rep(pos.zobrist_key);
             let halfmove = pos.halfmove_clock;
             let prev_ep = pos.make_null_move();
@@ -144,6 +155,43 @@ pub(crate) fn negamax(
         }
     }
 
+    // ProbCut: if a good capture beats beta by a margin even at reduced
+    // depth, the full search would almost certainly fail high too.
+    let probcut_beta = beta + PROBCUT_MARGIN.get();
+    if PROBCUT_ON.get() != 0
+        && !is_pv
+        && !in_check
+        && !singular_search
+        && depth >= 5
+        && beta.abs() < MATE_BOUND
+        && !tt.map_or(false, |e| e.depth >= depth - 3 && tt_score < probcut_beta)
+    {
+        let mut noisy = MoveList::new();
+        generate_legal_captures(pos, &mut noisy);
+        for &m in noisy.as_slice() {
+            if !see_ge(pos, m, probcut_beta - eval) {
+                continue;
+            }
+            state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+            state.local.stack[ply].last_move = Move::NULL;
+            state.push_rep(pos.zobrist_key);
+            pos.make_move(m);
+            let mut score = -quiescence(pos, state, -probcut_beta, -probcut_beta + 1, ply + 1);
+            if score >= probcut_beta {
+                score = -negamax(pos, state, depth - 4, -probcut_beta, -probcut_beta + 1, ply + 1, !cut_node, Move::NULL);
+            }
+            pos.unmake_move(m);
+            state.pop_rep();
+            if state.local.stopped {
+                return 0;
+            }
+            if score >= probcut_beta {
+                state.shared.store(pos.zobrist_key, depth - 3, score_to_tt(score, ply as i32), raw_eval, Bound::Lower, m.0 as u16);
+                return score - (probcut_beta - beta);
+            }
+        }
+    }
+
     // Internal iterative reduction
     if depth >= 4 && tt_move == 0 && !singular_search && (is_pv || cut_node) {
         depth -= 1;
@@ -158,9 +206,10 @@ pub(crate) fn negamax(
     let prev = [
         if ply >= 1 { state.local.stack[ply - 1].piece_to } else { None },
         if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
+        if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
     ];
     let killers = state.local.stack[ply].killers;
-    let mut picker = MovePicker::new(pos, list.as_slice(), tt_move, killers, &state.local.history, prev);
+    let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev);
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
     let orig_alpha = alpha;
@@ -172,8 +221,9 @@ pub(crate) fn negamax(
     let mut captures = [Move::NULL; 32];
     let mut n_captures = 0;
     let mut skip_quiets = false;
+    let tt_capture = tt_move != 0 && Move(tt_move as u32).flag().is_capture();
 
-    while let Some(m) = picker.next() {
+    while let Some(m) = picker.next(pos, &state.local.history) {
         if m == excluded {
             continue;
         }
@@ -193,23 +243,23 @@ pub(crate) fn negamax(
                     continue;
                 }
                 // Late move pruning
-                if move_count >= (3 + depth * depth) / (2 - improving as i32) {
+                if move_count >= (LMP_BASE.get() + depth * depth) / (2 - improving as i32) {
                     skip_quiets = true;
                     continue;
                 }
                 // Futility pruning
-                if !in_check && lmr_depth <= 8 && eval + 120 + 90 * lmr_depth <= alpha {
+                if !in_check && lmr_depth <= 8 && eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth <= alpha {
                     skip_quiets = true;
                     continue;
                 }
                 // History pruning
-                if lmr_depth <= 4 && history < -3500 * depth {
+                if lmr_depth <= 4 && history < -HIST_PRUNE.get() * depth {
                     continue;
                 }
-                if lmr_depth <= 8 && !see_ge(pos, m, -35 * lmr_depth * lmr_depth) {
+                if lmr_depth <= 8 && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
                     continue;
                 }
-            } else if depth <= 8 && !see_ge(pos, m, -90 * depth) {
+            } else if depth <= 8 && !see_ge(pos, m, -SEE_CAPTURE.get() * depth) {
                 continue;
             }
         }
@@ -223,14 +273,14 @@ pub(crate) fn negamax(
                 && tt.map_or(false, |e| e.depth >= depth - 3 && e.bound != Bound::Upper)
                 && tt_score.abs() < MATE_BOUND
             {
-                let singular_beta = tt_score - 2 * depth;
+                let singular_beta = tt_score - SING_MARGIN.get() * depth / 10;
                 let score = negamax(pos, state, (depth - 1) / 2, singular_beta - 1, singular_beta, ply, cut_node, m);
                 if state.local.stopped {
                     return 0;
                 }
                 if score < singular_beta {
                     extension = 1;
-                    if !is_pv && score < singular_beta - 25 {
+                    if !is_pv && score < singular_beta - SING_DOUBLE.get() {
                         extension = 2;
                     }
                 } else if singular_beta >= beta {
@@ -251,6 +301,7 @@ pub(crate) fn negamax(
         let nodes_before = state.local.nodes;
 
         state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+        state.local.stack[ply].last_move = if is_quiet { m } else { Move::NULL };
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
         state.shared.tt.prefetch(pos.zobrist_key);
@@ -263,13 +314,14 @@ pub(crate) fn negamax(
             if depth >= 3 && move_count > 1 + root as i32 {
                 r = lmr(depth, move_count);
                 if is_quiet {
-                    r -= history / 8192;
+                    r -= history / LMR_HIST_DIV.get();
                     r += !improving as i32;
+                    r += tt_capture as i32 * TT_CAPTURE_R.get();
                     if m == killers[0] || m == killers[1] {
                         r -= 1;
                     }
                 } else {
-                    r = r / 2 - history / 8192;
+                    r = r / 2 - history / LMR_HIST_DIV.get();
                 }
                 if cut_node {
                     r += 1;
@@ -284,7 +336,16 @@ pub(crate) fn negamax(
             }
             score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, true, Move::NULL);
             if r > 0 && score > alpha {
-                score = -negamax(pos, state, new_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
+                // a surprisingly good reduced result earns a deeper re-search
+                let mut re_depth = new_depth;
+                if DEEPER_ON.get() != 0 {
+                    if score > best + DEEPER_BASE.get() + 2 * new_depth {
+                        re_depth += 1;
+                    } else if score < best + new_depth {
+                        re_depth -= 1;
+                    }
+                }
+                score = -negamax(pos, state, re_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
             }
             full_window = is_pv && score > alpha && (root || score < beta);
         }

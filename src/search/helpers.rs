@@ -78,8 +78,12 @@ pub(crate) fn is_insufficient_material(pos: &Position) -> bool {
 /// Draw by insufficient material, fifty-move rule or repetition. Needs no
 /// move list, so callers can test it before generating moves.
 pub(crate) fn draw_score(pos: &Position, state: &SearchState) -> Option<i32> {
-    if is_insufficient_material(pos) || pos.halfmove_clock >= 100 || state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
+    if is_insufficient_material(pos) {
         return Some(0);
+    }
+    if pos.halfmove_clock >= 100 || state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
+        let contempt = super::CONTEMPT.load(std::sync::atomic::Ordering::Relaxed);
+        return Some(if pos.side_to_move.idx() == state.local.root_stm { -contempt } else { contempt });
     }
     None
 }

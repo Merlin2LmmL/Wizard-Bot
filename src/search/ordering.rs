@@ -1,23 +1,47 @@
 use crate::movegen::see_ge;
+use super::params::{CONT1_W, CONT2_W, CONT4_W, CORR_PAWN_DIV, CORR_PIECE_DIV, PAWN_HIST_W};
+use std::mem::MaybeUninit;
 use crate::position::*;
 
 const MAX_HISTORY: i32 = 16384;
 /// 12 pieces * 64 squares
 const PIECE_TO: usize = 768;
 const CORR_SIZE: usize = 16384;
+const PAWN_HIST: usize = 512;
+/// Piece-to of the moves 1, 2 and 4 plies back feed the quiet history.
+pub(crate) const PREV_PLIES: usize = 3;
 
 /// All the move-ordering statistics one thread learns.
 pub struct History {
     main: Box<[[[i16; 64]; 64]; 2]>,
     capture: Box<[[i16; 8]; PIECE_TO]>,
+    /// [ply distance 1, 2, 4][previous piece-to][piece-to]
     continuation: Vec<i16>,
     counter: Box<[Move; PIECE_TO]>,
-    correction: Box<[[i32; CORR_SIZE]; 2]>,
+    /// Indexed by pawn structure and piece-to, for quiet moves.
+    pawn: Vec<i16>,
+    /// Indexed by pawn structure, white pieces and black pieces.
+    correction: Box<[[[i32; CORR_SIZE]; 2]; 3]>,
 }
 
 #[inline]
 pub(crate) fn piece_to(pos: &Position, m: Move) -> usize {
     (pos.side_to_move.idx() * 6 + m.piece() as usize) * 64 + m.to_sq() as usize
+}
+
+#[inline]
+fn piece_index(pos: &Position, color: usize) -> usize {
+    let p = &pos.pieces[color];
+    let h = p[PieceType::Knight as usize].wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ p[PieceType::Bishop as usize].wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ p[PieceType::Rook as usize].wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ p[PieceType::Queen as usize].wrapping_mul(0x27D4_EB2F_1656_67C5)
+        ^ p[PieceType::King as usize].wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    (h >> 50) as usize
+}
+
+fn correction_indices(pos: &Position) -> [usize; 3] {
+    [pawn_index(pos), piece_index(pos, 0), piece_index(pos, 1)]
 }
 
 /// Moves the entry towards the bonus, saturating at +/- MAX_HISTORY.
@@ -39,30 +63,47 @@ impl History {
         History {
             main: Box::new([[[0; 64]; 64]; 2]),
             capture: Box::new([[0; 8]; PIECE_TO]),
-            continuation: vec![0; PIECE_TO * PIECE_TO],
+            continuation: vec![0; PREV_PLIES * PIECE_TO * PIECE_TO],
             counter: Box::new([Move::NULL; PIECE_TO]),
-            correction: Box::new([[0; CORR_SIZE]; 2]),
+            pawn: vec![0; PAWN_HIST * PIECE_TO],
+            correction: Box::new([[[0; CORR_SIZE]; 2]; 3]),
         }
+    }
+
+    #[inline]
+    fn cont_index(i: usize, prev: usize, pt: usize) -> usize {
+        (i * PIECE_TO + prev) * PIECE_TO + pt
     }
 
     /// Combined quiet-move score. `prev` holds the piece-to indices of the
-    /// moves one and two plies back.
+    /// moves one, two and four plies back.
     #[inline]
-    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: [Option<usize>; 2]) -> i32 {
+    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES]) -> i32 {
         let mut score = self.main[pos.side_to_move.idx()][m.from_sq() as usize][m.to_sq() as usize] as i32;
         let pt = piece_to(pos, m);
-        for p in prev.into_iter().flatten() {
-            score += self.continuation[p * PIECE_TO + pt] as i32;
+        let weights = [CONT1_W.get(), CONT2_W.get(), CONT4_W.get()];
+        for (i, p) in prev.into_iter().enumerate() {
+            if let Some(p) = p {
+                score += self.continuation[Self::cont_index(i, p, pt)] as i32 * weights[i] / 16;
+            }
         }
-        score
+        score + self.pawn[pawn_index(pos) % PAWN_HIST * PIECE_TO + pt] as i32 * PAWN_HIST_W.get() / 16
     }
 
-    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: [Option<usize>; 2], bonus: i32) {
+    /// Plain from-to history only (used to rate the opponent's last move).
+    pub(crate) fn update_main(&mut self, color: usize, m: Move, bonus: i32) {
+        apply(&mut self.main[color][m.from_sq() as usize][m.to_sq() as usize], bonus);
+    }
+
+    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], bonus: i32) {
         apply(&mut self.main[pos.side_to_move.idx()][m.from_sq() as usize][m.to_sq() as usize], bonus);
         let pt = piece_to(pos, m);
-        for p in prev.into_iter().flatten() {
-            apply(&mut self.continuation[p * PIECE_TO + pt], bonus);
+        for (i, p) in prev.into_iter().enumerate() {
+            if let Some(p) = p {
+                apply(&mut self.continuation[Self::cont_index(i, p, pt)], bonus);
+            }
         }
+        apply(&mut self.pawn[pawn_index(pos) % PAWN_HIST * PIECE_TO + pt], bonus);
     }
 
     #[inline]
@@ -84,50 +125,63 @@ impl History {
         }
     }
 
-    /// Static eval nudged by how far off it has been for this pawn structure.
+    /// Static eval nudged by how far off it has been in similar positions.
     pub(crate) fn corrected_eval(&self, pos: &Position, raw: i32) -> i32 {
-        raw + self.correction[pos.side_to_move.idx()][pawn_index(pos)] / 16
+        let stm = pos.side_to_move.idx();
+        let [pawns, white, black] = correction_indices(pos);
+        let c = &self.correction;
+        raw + c[0][stm][pawns] / CORR_PAWN_DIV.get() + (c[1][stm][white] + c[2][stm][black]) / CORR_PIECE_DIV.get()
     }
 
     pub(crate) fn update_correction(&mut self, pos: &Position, diff: i32, depth: i32) {
         let bonus = (diff * depth / 8).clamp(-256, 256);
-        let e = &mut self.correction[pos.side_to_move.idx()][pawn_index(pos)];
-        *e += bonus - *e * bonus.abs() / 1024;
+        let stm = pos.side_to_move.idx();
+        for (table, index) in self.correction.iter_mut().zip(correction_indices(pos)) {
+            let e = &mut table[stm][index];
+            *e += bonus - *e * bonus.abs() / 1024;
+        }
     }
 }
 
-const TT_MOVE: i32 = 1 << 30;
 const GOOD_CAPTURE: i32 = 1 << 24;
 const KILLER_1: i32 = 1 << 22;
 const KILLER_2: i32 = KILLER_1 - 1;
 const COUNTER: i32 = KILLER_1 - 2;
 const BAD_CAPTURE: i32 = -(1 << 24);
 
-/// Scores every move once, then picks the best remaining one on demand, so a
-/// node that cuts off early never sorts the rest.
-pub(crate) struct MovePicker {
-    moves: [Move; MAX_MOVES],
-    scores: [i32; MAX_MOVES],
-    len: usize,
+/// Picks the best remaining move on demand, so a node that cuts off early
+/// never scores (or sorts) the rest. The TT move is handed out before any
+/// scoring happens.
+pub(crate) struct MovePicker<'a> {
+    moves: &'a mut [Move],
+    scores: [MaybeUninit<i32>; MAX_MOVES],
+    tt_move: u16,
+    killers: [Move; 2],
+    prev: [Option<usize>; PREV_PLIES],
     next: usize,
+    scored: bool,
 }
 
-impl MovePicker {
-    pub(crate) fn new(
-        pos: &Position,
-        list: &[Move],
-        tt_move: u16,
-        killers: [Move; 2],
-        history: &History,
-        prev: [Option<usize>; 2],
-    ) -> Self {
-        let mut picker = MovePicker { moves: [Move::NULL; MAX_MOVES], scores: [0; MAX_MOVES], len: list.len(), next: 0 };
-        let counter = history.counter(prev[0]);
-        for (i, &m) in list.iter().enumerate() {
+impl<'a> MovePicker<'a> {
+    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES]) -> Self {
+        MovePicker {
+            moves,
+            scores: [MaybeUninit::uninit(); MAX_MOVES],
+            tt_move,
+            killers,
+            prev,
+            next: 0,
+            scored: false,
+        }
+    }
+
+    fn score_rest(&mut self, pos: &Position, history: &History) {
+        let counter = history.counter(self.prev[0]);
+        for i in self.next..self.moves.len() {
+            let m = self.moves[i];
             let flag = m.flag();
-            picker.moves[i] = m;
-            picker.scores[i] = if m.0 as u16 == tt_move {
-                TT_MOVE
+            let score = if m.0 as u16 == self.tt_move {
+                1 << 30
             } else if flag.is_capture() || flag == MoveFlag::PromoQ {
                 let victim = if flag.is_capture() { piece_value(m.captured()) } else { 0 };
                 let order = victim * 16 + history.capture(pos, m) / 8;
@@ -139,26 +193,40 @@ impl MovePicker {
                 }
             } else if flag.is_promotion() {
                 BAD_CAPTURE
-            } else if m == killers[0] {
+            } else if m == self.killers[0] {
                 KILLER_1
-            } else if m == killers[1] {
+            } else if m == self.killers[1] {
                 KILLER_2
             } else if m == counter {
                 COUNTER
             } else {
-                history.quiet(pos, m, prev)
+                history.quiet(pos, m, self.prev)
             };
+            self.scores[i] = MaybeUninit::new(score);
         }
-        picker
+        self.scored = true;
     }
 
-    pub(crate) fn next(&mut self) -> Option<Move> {
-        if self.next >= self.len {
+    pub(crate) fn next(&mut self, pos: &Position, history: &History) -> Option<Move> {
+        let len = self.moves.len();
+        if self.next >= len {
             return None;
         }
+        if !self.scored {
+            if false && self.next == 0 && self.tt_move != 0 {
+                if let Some(i) = self.moves.iter().position(|m| m.0 as u16 == self.tt_move) {
+                    self.moves.swap(0, i);
+                    self.next = 1;
+                    return Some(self.moves[0]);
+                }
+            }
+            self.score_rest(pos, history);
+        }
+        // SAFETY: score_rest filled every score from the first unpicked move on.
+        let score = |s: &[MaybeUninit<i32>; MAX_MOVES], i: usize| unsafe { s[i].assume_init() };
         let mut best = self.next;
-        for i in self.next + 1..self.len {
-            if self.scores[i] > self.scores[best] {
+        for i in self.next + 1..len {
+            if score(&self.scores, i) > score(&self.scores, best) {
                 best = i;
             }
         }

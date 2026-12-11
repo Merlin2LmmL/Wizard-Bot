@@ -20,6 +20,37 @@ pub const LAYER_STACKS: usize = 8;
 pub const FC_0_OUTPUTS: usize = 15;
 pub const FC_1_OUTPUTS: usize = 32;
 
+/// out[j] = clamp(acc[j]) * clamp(acc[j + half]) / 128, clamping to 0..=127.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn multiply_halves(acc: &[i16; HALF_DIMENSIONS], out: &mut [u8]) {
+    let (a, b) = acc.split_at(HALF_DIMENSIONS / 2);
+    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        *o = ((x.clamp(0, 127) as i32 * y.clamp(0, 127) as i32) / 128) as u8;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn multiply_halves(acc: &[i16; HALF_DIMENSIONS], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    const HALF: usize = HALF_DIMENSIONS / 2;
+    assert!(out.len() == HALF);
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let max = _mm256_set1_epi16(127);
+        let load = |i: usize| {
+            let v = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
+            _mm256_min_epi16(_mm256_max_epi16(v, zero), max)
+        };
+        for j in (0..HALF).step_by(32) {
+            let first = _mm256_srli_epi16::<7>(_mm256_mullo_epi16(load(j), load(j + HALF)));
+            let second = _mm256_srli_epi16::<7>(_mm256_mullo_epi16(load(j + 16), load(j + HALF + 16)));
+            // packus interleaves the 128-bit lanes; put them back in order
+            let packed = _mm256_permute4x64_epi64::<0b11011000>(_mm256_packus_epi16(first, second));
+            _mm256_storeu_si256(out.as_mut_ptr().add(j) as *mut __m256i, packed);
+        }
+    }
+}
+
 /// One "network" bucket: fc_0 -> (ac_sqr_0, ac_0) -> fc_1 -> ac_1 -> fc_2.
 /// Stockfish/src/nnue/nnue_architecture.h:47-58
 pub struct Network {
@@ -80,9 +111,10 @@ impl Network {
 
         // combined = [sqr_clipped_relu(fc_0_out[..15]), clipped_relu(fc_0_out[..15])];
         // fc_0_out[15], the extra output, feeds the skip connection below.
-        let mut combined = [0u8; FC_0_OUTPUTS * 2];
+        // padded to a full SIMD register for fc_1
+        let mut combined = [0u8; 32];
         layers::sqr_clipped_relu_into(&fc_0_out[..FC_0_OUTPUTS], WEIGHT_SCALE_BITS, &mut combined[..FC_0_OUTPUTS]);
-        layers::clipped_relu_into(&fc_0_out[..FC_0_OUTPUTS], WEIGHT_SCALE_BITS, &mut combined[FC_0_OUTPUTS..]);
+        layers::clipped_relu_into(&fc_0_out[..FC_0_OUTPUTS], WEIGHT_SCALE_BITS, &mut combined[FC_0_OUTPUTS..FC_0_OUTPUTS * 2]);
 
         let mut fc_1_out = [0i32; FC_1_OUTPUTS];
         self.fc_1.propagate_into(&combined, &mut fc_1_out);
@@ -212,13 +244,7 @@ impl NnueEvaluator {
         let mut output = [0u8; HALF_DIMENSIONS];
         const HALF: usize = HALF_DIMENSIONS / 2;
         for p in 0..2 {
-            let offset = HALF * p;
-            let acc = accumulation[perspectives[p]];
-            for j in 0..HALF {
-                let sum0 = acc[j].clamp(0, 127) as i32;
-                let sum1 = acc[j + HALF].clamp(0, 127) as i32;
-                output[offset + j] = ((sum0 * sum1) / 128) as u8;
-            }
+            multiply_halves(accumulation[perspectives[p]], &mut output[HALF * p..HALF * (p + 1)]);
         }
 
         (psqt, output)

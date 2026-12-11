@@ -60,6 +60,9 @@ pub struct CheckingSquares {
     pub bishop: Bitboard,
     pub rook: Bitboard,
     pub queen: Bitboard,
+    /// Our pieces that are the only thing between one of our sliders and
+    /// their king, i.e. the ones whose moves can discover a check.
+    pub blockers: Bitboard,
 }
 
 /// Computes `CheckingSquares` for `us.opponent()`'s king. Call this once
@@ -71,7 +74,19 @@ pub fn compute_checking_squares(pos: &Position, us: Color) -> CheckingSquares {
     let occ = pos.occ_all;
     // Same "ask from the defender's perspective" trick attackers_of() uses.
     let defender_is_white = us == Color::Black;
+    let mine = &pos.pieces[us.idx()];
+    let mut snipers = (rook_attacks(king_sq, 0) & (mine[PieceType::Rook as usize] | mine[PieceType::Queen as usize]))
+        | (bishop_attacks(king_sq, 0) & (mine[PieceType::Bishop as usize] | mine[PieceType::Queen as usize]));
+    let mut blockers = 0;
+    while snipers != 0 {
+        let s = pop_lsb(&mut snipers);
+        let between = ray_between(king_sq, s) & occ;
+        if between.count_ones() == 1 && between & pos.occ[us.idx()] != 0 {
+            blockers |= between;
+        }
+    }
     CheckingSquares {
+        blockers,
         pawn: pawn_attacks(defender_is_white, king_sq),
         knight: knight_attacks(king_sq),
         bishop: bishop_attacks(king_sq, occ),
@@ -111,6 +126,14 @@ pub fn gives_check(pos: &Position, m: Move, ctx: &CheckingSquares) -> bool {
     };
     if direct {
         return true;
+    }
+    // Without a discovered check, castling, en passant or a promotion
+    // (the pawn itself may have been blocking the new slider) the table above is exact.
+    if ctx.blockers & bit(m.from_sq()) == 0
+        && !flag.is_promotion()
+        && !matches!(flag, MoveFlag::KingCastle | MoveFlag::QueenCastle | MoveFlag::EpCapture)
+    {
+        return false;
     }
 
     // Slow path: everything the table can't (or, given its stale-occupancy
@@ -193,9 +216,21 @@ fn gives_check_full(pos: &Position, m: Move) -> bool {
 
 struct GenContext {
     checkmask: Bitboard,
-    pin_mask: [Bitboard; 64], // ALL bits set = not pinned (sentinel: we use a parallel "is_pinned" array)
-    is_pinned: [bool; 64],
+    /// Our pieces pinned to the king, with the line each may move along.
+    pinned: Bitboard,
+    pin_lines: [(u8, Bitboard); 8],
+    n_pins: usize,
     num_checkers: u32,
+}
+
+impl GenContext {
+    #[inline]
+    fn pin_mask(&self, square: u8) -> Bitboard {
+        if self.pinned & bit(square) == 0 {
+            return ALL;
+        }
+        self.pin_lines[..self.n_pins].iter().find(|(s, _)| *s == square).map_or(ALL, |&(_, mask)| mask)
+    }
 }
 
 fn compute_context(pos: &Position, us: Color) -> GenContext {
@@ -222,8 +257,7 @@ fn compute_context(pos: &Position, us: Color) -> GenContext {
         0
     };
 
-    let mut is_pinned = [false; 64];
-    let mut pin_mask = [ALL; 64];
+    let mut pins = Pins { pinned: 0, lines: [(0, 0); 8], n: 0 };
 
     let them_rook_like =
         pos.pieces[them.idx()][PieceType::Rook as usize] | pos.pieces[them.idx()][PieceType::Queen as usize];
@@ -231,29 +265,28 @@ fn compute_context(pos: &Position, us: Color) -> GenContext {
         pos.pieces[them.idx()][PieceType::Bishop as usize] | pos.pieces[them.idx()][PieceType::Queen as usize];
 
     for &dir in ROOK_DIRS.iter() {
-        scan_pin_dir(pos, us, ksq, dir, them_rook_like, &mut is_pinned, &mut pin_mask);
+        scan_pin_dir(pos, us, ksq, dir, them_rook_like, &mut pins);
     }
     for &dir in BISHOP_DIRS.iter() {
-        scan_pin_dir(pos, us, ksq, dir, them_bishop_like, &mut is_pinned, &mut pin_mask);
+        scan_pin_dir(pos, us, ksq, dir, them_bishop_like, &mut pins);
     }
 
     GenContext {
         checkmask,
-        pin_mask,
-        is_pinned,
+        pinned: pins.pinned,
+        pin_lines: pins.lines,
+        n_pins: pins.n,
         num_checkers,
     }
 }
 
-fn scan_pin_dir(
-    pos: &Position,
-    us: Color,
-    ksq: u8,
-    dir: usize,
-    enemy_sliders_this_dir: Bitboard,
-    is_pinned: &mut [bool; 64],
-    pin_mask: &mut [Bitboard; 64],
-) {
+struct Pins {
+    pinned: Bitboard,
+    lines: [(u8, Bitboard); 8],
+    n: usize,
+}
+
+fn scan_pin_dir(pos: &Position, us: Color, ksq: u8, dir: usize, enemy_sliders_this_dir: Bitboard, pins: &mut Pins) {
     let ray = RAY_TABLES.rays[dir][ksq as usize];
     let occ_on_ray = ray & pos.occ_all;
     if occ_on_ray == 0 {
@@ -272,12 +305,13 @@ fn scan_pin_dir(
     }
     let second_sq = nearest_on_ray(first_sq, dir, occ_beyond);
     if enemy_sliders_this_dir & bit(second_sq) != 0 {
-        is_pinned[first_sq as usize] = true;
+        pins.pinned |= bit(first_sq);
         // legal destinations for the pinned piece: the ray from king through
         // pinner (inclusive of pinner), i.e. (ray from ksq in dir) minus
         // (ray beyond the pinner).
         let ray_beyond_pinner = RAY_TABLES.rays[dir][second_sq as usize];
-        pin_mask[first_sq as usize] = ray & !ray_beyond_pinner;
+        pins.lines[pins.n] = (first_sq, ray & !ray_beyond_pinner);
+        pins.n += 1;
     }
 }
 
@@ -294,29 +328,39 @@ fn nearest_on_ray(from: u8, dir: usize, occ_on_ray: Bitboard) -> u8 {
 
 /// Generate all legal moves for the side to move into `list`.
 pub fn generate_legal_moves(pos: &Position, list: &mut MoveList) {
+    generate::<false>(pos, list);
+}
+
+/// Captures, en passant and queen promotions only. Not meant for positions
+/// where the side to move is in check.
+pub fn generate_legal_captures(pos: &Position, list: &mut MoveList) {
+    generate::<true>(pos, list);
+}
+
+fn generate<const CAPTURES: bool>(pos: &Position, list: &mut MoveList) {
     let us = pos.side_to_move;
     let them = us.opponent();
     let ctx = compute_context(pos, us);
 
     // King moves (always generated; not filtered by checkmask/pins)
-    gen_king_moves(pos, us, them, list);
+    gen_king_moves::<CAPTURES>(pos, us, them, list);
 
     if ctx.num_checkers >= 2 {
         return; // double check: only king moves are legal
     }
 
-    gen_pawn_moves(pos, us, &ctx, list);
-    gen_piece_moves(pos, us, PieceType::Knight, &ctx, list, |sq, _occ| knight_attacks(sq));
-    gen_piece_moves(pos, us, PieceType::Bishop, &ctx, list, |sq, occ| bishop_attacks(sq, occ));
-    gen_piece_moves(pos, us, PieceType::Rook, &ctx, list, |sq, occ| rook_attacks(sq, occ));
-    gen_piece_moves(pos, us, PieceType::Queen, &ctx, list, |sq, occ| queen_attacks(sq, occ));
+    gen_pawn_moves::<CAPTURES>(pos, us, &ctx, list);
+    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Knight, &ctx, list, |sq, _occ| knight_attacks(sq));
+    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Bishop, &ctx, list, |sq, occ| bishop_attacks(sq, occ));
+    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Rook, &ctx, list, |sq, occ| rook_attacks(sq, occ));
+    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Queen, &ctx, list, |sq, occ| queen_attacks(sq, occ));
 
-    if ctx.num_checkers == 0 {
+    if !CAPTURES && ctx.num_checkers == 0 {
         gen_castling(pos, us, them, list);
     }
 }
 
-fn gen_piece_moves<F: Fn(u8, Bitboard) -> Bitboard>(
+fn gen_piece_moves<const CAPTURES: bool, F: Fn(u8, Bitboard) -> Bitboard>(
     pos: &Position,
     us: Color,
     pt: PieceType,
@@ -328,9 +372,10 @@ fn gen_piece_moves<F: Fn(u8, Bitboard) -> Bitboard>(
     while bb != 0 {
         let from = pop_lsb(&mut bb);
         let mut targets = attacks_fn(from, pos.occ_all) & !pos.occ[us.idx()] & ctx.checkmask;
-        if ctx.is_pinned[from as usize] {
-            targets &= ctx.pin_mask[from as usize];
+        if CAPTURES {
+            targets &= pos.occ[us.opponent().idx()];
         }
+        targets &= ctx.pin_mask(from);
         let mut t = targets;
         while t != 0 {
             let to = pop_lsb(&mut t);
@@ -341,10 +386,13 @@ fn gen_piece_moves<F: Fn(u8, Bitboard) -> Bitboard>(
     }
 }
 
-fn gen_king_moves(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
+fn gen_king_moves<const CAPTURES: bool>(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
     let ksq = pos.king_square[us.idx()];
     let occ_without_king = pos.occ_all & !bit(ksq);
     let mut targets = king_attacks(ksq) & !pos.occ[us.idx()];
+    if CAPTURES {
+        targets &= pos.occ[them.idx()];
+    }
     let mut t = targets;
     while t != 0 {
         let to = pop_lsb(&mut t);
@@ -400,7 +448,7 @@ fn gen_castling(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
     }
 }
 
-fn gen_pawn_moves(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveList) {
+fn gen_pawn_moves<const CAPTURES: bool>(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveList) {
     let is_white = us == Color::White;
     let them = us.opponent();
     let mut pawns = pos.pieces[us.idx()][PieceType::Pawn as usize];
@@ -412,7 +460,7 @@ fn gen_pawn_moves(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveLi
         let from = pop_lsb(&mut pawns);
         let from_rank = rank_of(from);
         let pin_ok = |dest: u8| -> bool {
-            !ctx.is_pinned[from as usize] || (ctx.pin_mask[from as usize] & bit(dest) != 0)
+            ctx.pin_mask(from) & bit(dest) != 0
         };
 
         // Single push
@@ -421,10 +469,14 @@ fn gen_pawn_moves(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveLi
             let one = one_sq as u8;
             if pos.occ_all & bit(one) == 0 {
                 if ctx.checkmask & bit(one) != 0 && pin_ok(one) {
-                    push_pawn_move(list, from, one, promo_rank, false, PieceType::None);
+                    if !CAPTURES {
+                        push_pawn_move(list, from, one, promo_rank, false, PieceType::None);
+                    } else if rank_of(one) == promo_rank {
+                        list.push(Move::new(from, one, MoveFlag::PromoQ, PieceType::Pawn, PieceType::None));
+                    }
                 }
                 // Double push
-                if from_rank == start_rank {
+                if !CAPTURES && from_rank == start_rank {
                     let two_sq = one_sq + push_dir;
                     if (0..64).contains(&two_sq) {
                         let two = two_sq as u8;
@@ -652,6 +704,33 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captures_match_filtered_full_generation() {
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/1P6/8/8/8/8/6p1/4K3 w - - 0 1",
+            "8/8/8/2k5/3Pp3/8/8/4K2R b K d3 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            let mut full = MoveList::new();
+            generate_legal_moves(&pos, &mut full);
+            let wanted: Vec<_> = full
+                .as_slice()
+                .iter()
+                .filter(|m| m.flag().is_capture() || m.flag() == MoveFlag::PromoQ)
+                .map(|m| m.0)
+                .collect();
+            let mut caps = MoveList::new();
+            generate_legal_captures(&pos, &mut caps);
+            let got: Vec<_> = caps.as_slice().iter().map(|m| m.0).collect();
+            assert_eq!(got, wanted, "{fen}");
+        }
+    }
+
     use super::*;
 
     #[test]
