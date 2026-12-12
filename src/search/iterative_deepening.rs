@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState};
-use super::{now_ms, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
+use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
 use crate::position::*;
@@ -99,7 +99,6 @@ const SKIP_PHASE: [i32; 20] = [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4
 fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth: i32, thread_idx: usize, mut send: F) -> Move {
     let start = now_ms();
     state.local.root_stm = pos.side_to_move.idx();
-    let soft = f64::from_bits(SOFT_DEADLINE_BITS.load(Ordering::Relaxed));
     let mut best_move = state.local.root_moves[0];
     if state.local.deadline_ms < start {
         return best_move;
@@ -177,12 +176,15 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
 
         // Spend less when the best move is settled, more when it keeps
         // changing or the score is falling.
+        // a ponderhit moves both the soft deadline and the clock start
+        let soft = f64::from_bits(SOFT_DEADLINE_BITS.load(Ordering::Relaxed));
+        let clock_start = f64::from_bits(CLOCK_START_BITS.load(Ordering::Relaxed)).max(start);
         if soft > 0.0 && !state.local.helper && depth >= 5 {
             let effort = state.local.best_effort as f64 / (state.local.nodes - nodes_before).max(1) as f64;
             let stability = 1.4 - 0.1 * stable.min(7) as f64;
             let falling = if score_drop > 25 { 1.3 } else { 1.0 };
             let scale = stability * falling * (1.5 - effort).clamp(0.6, 1.4);
-            if now_ms() - start >= (soft - start) * scale {
+            if now_ms() - clock_start >= (soft - clock_start) * scale {
                 break;
             }
         }

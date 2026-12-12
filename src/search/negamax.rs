@@ -343,7 +343,7 @@ pub(crate) fn negamax(
                 }
                 // the verification search used this ply's PV slot
                 state.local.pv_len[ply] = 0;
-            } else if checks && see_ge(pos, m, 0) {
+            } else if checks && CHECK_EXT.get() != 0 && see_ge(pos, m, 0) {
                 extension = 1;
             } else if X_LDSE.get() != 0
                 && move_count == 0
@@ -422,7 +422,8 @@ pub(crate) fn negamax(
                 r = r.clamp(0, (new_depth - 1).max(0));
             }
             state.local.stack[ply].reduction = r;
-            score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, true, Move::NULL);
+            let child_cut = if super::params::CUT_FIX.get() != 0 { !cut_node } else { true };
+            score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, child_cut, Move::NULL);
             state.local.stack[ply].reduction = 0;
             if r > 0 && score > alpha {
                 // a surprisingly good reduced result earns a deeper re-search
@@ -459,6 +460,9 @@ pub(crate) fn negamax(
                 alpha = score;
                 if is_pv {
                     state.local.update_pv(ply, m);
+                }
+                if ALPHA_RED.get() > 0 && score < beta && depth > 2 && depth < 14 && score.abs() < MATE_BOUND {
+                    depth -= ALPHA_RED.get();
                 }
                 if root {
                     state.local.root_best = m;
@@ -519,6 +523,10 @@ pub(crate) fn negamax(
             let bonus = history_bonus(depth) * w / 16;
             state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, bonus);
         }
+    }
+
+    if FH_BLEND.get() != 0 && best >= beta && best.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
+        best = (best * depth + beta) / (depth + 1);
     }
 
     if !singular_search {

@@ -31,7 +31,6 @@ import logging
 import os
 import random
 import re
-import select
 import signal
 import subprocess
 import sys
@@ -252,20 +251,27 @@ class Engine:
         self.send(position + (" moves " + " ".join(moves) if moves else ""))
 
     def best_move(self, fen, moves, wtime, btime, winc, binc):
-        self.stop_ponder()
-        self.set_position(fen, moves)
-        self.send(f"go wtime {wtime} btime {btime} winc {winc} binc {binc}")
+        if self.pondering and moves == self.ponder_moves:
+            # the opponent played the guessed move: keep the search running
+            self.pondering = False
+            time.sleep(max(0, self.ponder_started + 0.2 - time.time()))
+            self.send("ponderhit")
+        else:
+            self.stop_ponder()
+            self.set_position(fen, moves)
+            self.send(f"go wtime {wtime} btime {btime} winc {winc} binc {binc}")
         best, info = self.read_until("bestmove")
         move = best.split()[1]
         pv = info.split(" pv ")[1].split() if " pv " in info else []
         reply = pv[1] if len(pv) > 1 and pv[0] == move else None
         return move, info.split(" pv ")[0], reply
 
-    def start_ponder(self, fen, moves):
+    def start_ponder(self, fen, moves, wtime, btime, winc, binc):
         """Think about the expected reply while the opponent is on move. The
         transposition table keeps what it finds for our next search."""
         self.set_position(fen, moves)
-        self.send("go infinite")
+        self.send(f"go ponder wtime {wtime} btime {btime} winc {winc} binc {binc}")
+        self.ponder_moves = moves
         self.pondering = True
         self.ponder_started = time.time()
 
@@ -276,15 +282,7 @@ class Engine:
         # a stop that arrives before the search has really started is lost
         time.sleep(max(0, self.ponder_started + 0.2 - time.time()))
         self.send("stop")
-        while True:
-            if not select.select([self.process.stdout], [], [], 2.0)[0]:
-                self.send("stop")
-                continue
-            line = self.process.stdout.readline()
-            if not line:
-                raise RuntimeError("engine exited")
-            if line.startswith("bestmove"):
-                return
+        self.read_until("bestmove")
 
     def close(self):
         self.process.kill()
@@ -389,7 +387,9 @@ class Game(threading.Thread):
         # Keep some time back for the trip to Lichess and back.
         overhead = self.bot.config["engine"]["move_overhead_ms"]
         wtime, btime = (max(100, state[k] - overhead) for k in ("wtime", "btime"))
+        started = time.time()
         move, info, reply = engine.best_move(fen, moves, wtime, btime, state["winc"], state["binc"])
+        spent = int((time.time() - started) * 1000)
         self.log.info("%3d. %-5s %s", len(moves) // 2 + 1, move, info)
         score = re.search(r"depth (\d+) .*?score (cp|mate) (-?\d+)", info)
         if score:
@@ -402,7 +402,13 @@ class Game(threading.Thread):
                 if not response.ok:
                     log.warning("Move %s in %s rejected: %s", move, self.id, response.text[:200])
                 elif reply and self.bot.config.get("ponder", True):
-                    engine.start_ponder(fen, moves + [move, reply])
+                    # our clock as it stands once the move is in
+                    if self.info["color"] == "white":
+                        wtime += state["winc"] - spent
+                    else:
+                        btime += state["binc"] - spent
+                    engine.start_ponder(fen, moves + [move, reply], max(100, wtime), max(100, btime),
+                                        state["winc"], state["binc"])
                 return
             time.sleep(1)
 

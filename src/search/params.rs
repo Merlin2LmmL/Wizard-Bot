@@ -22,6 +22,14 @@ macro_rules! params {
 }
 
 params! {
+    CUT_FIX = 1, 0, 1;
+    CHECK_EXT = 0, 0, 1;
+    FH_BLEND = 0, 0, 1;
+    ALPHA_RED = 1, 0, 2;
+    TM_MOVES = 20, 8, 50;
+    TM_SOFT = 100, 25, 160;
+    TM_HARD = 300, 150, 600;
+    TM_INC = 75, 25, 100;
     HIST_BONUS_MUL = 191, 60, 400;
     HIST_BONUS_SUB = 72, 0, 300;
     HIST_BONUS_MAX = 1683, 600, 3000;

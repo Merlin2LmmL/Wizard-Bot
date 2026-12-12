@@ -1,6 +1,6 @@
 use super::ordering::History;
 use super::tt::SharedSearch;
-use super::{now_ms, GO_TOKEN, HELPER_STOP, MAX_PLY, STOP_FLAG};
+use super::{NODE_LIMIT, now_ms, GO_TOKEN, HARD_DEADLINE_BITS, HELPER_STOP, MAX_PLY, STOP_FLAG};
 use crate::position::Move;
 use std::sync::atomic::Ordering;
 
@@ -114,7 +114,8 @@ impl SearchState {
         if STOP_FLAG.load(Ordering::Relaxed)
             || self.local.go_token != GO_TOKEN.load(Ordering::Relaxed)
             || (self.local.helper && HELPER_STOP.load(Ordering::Relaxed))
-            || now_ms() >= self.local.deadline_ms
+            || now_ms() >= f64::from_bits(HARD_DEADLINE_BITS.load(Ordering::Relaxed))
+            || (NODE_LIMIT.load(Ordering::Relaxed) > 0 && self.local.nodes >= NODE_LIMIT.load(Ordering::Relaxed))
         {
             self.local.stopped = true;
         }

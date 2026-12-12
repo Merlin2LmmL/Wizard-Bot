@@ -15,6 +15,8 @@ fn main() {
             if line.trim() == "stop" {
                 STOP_FLAG.store(true, Ordering::SeqCst);
                 GO_TOKEN.fetch_add(1, Ordering::SeqCst);
+            } else if line.trim() == "ponderhit" {
+                wizardbot_engine::search::ponderhit();
             } else if tx.send(line).is_err() {
                 break;
             }
