@@ -27,9 +27,34 @@ use crate::position::Position;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+pub static NODE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GO_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// f64 bits of the "don't start another iteration after this" time (0 = none).
 pub static SOFT_DEADLINE_BITS: AtomicU64 = AtomicU64::new(0);
+/// f64 bits of the hard stop time; `ponderhit` moves it while a search runs.
+pub static HARD_DEADLINE_BITS: AtomicU64 = AtomicU64::new(0);
+/// f64 bits of when the clock started for the soft-deadline check (0 = search start).
+pub static CLOCK_START_BITS: AtomicU64 = AtomicU64::new(0);
+/// Soft and hard time budgets (ms) held back while pondering.
+pub static PONDER_SOFT_MS: AtomicU64 = AtomicU64::new(0);
+pub static PONDER_HARD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The opponent played the move we were pondering on: start the clock now.
+pub fn ponderhit() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let now = now_ms();
+    let soft = f64::from_bits(PONDER_SOFT_MS.load(SeqCst));
+    let mut hard = f64::from_bits(PONDER_HARD_MS.load(SeqCst));
+    // the ponder time already counts as deeper search, so don't stretch far
+    if soft > 0.0 {
+        hard = hard.min(soft * 1.5);
+    }
+    CLOCK_START_BITS.store(now.to_bits(), SeqCst);
+    if soft > 0.0 {
+        SOFT_DEADLINE_BITS.store((now + soft).to_bits(), SeqCst);
+    }
+    HARD_DEADLINE_BITS.store((now + hard).to_bits(), SeqCst);
+}
 /// Tells Lazy SMP helper threads that the main thread has finished.
 pub(crate) static HELPER_STOP: AtomicBool = AtomicBool::new(false);
 

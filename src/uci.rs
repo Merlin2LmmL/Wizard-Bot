@@ -1,5 +1,5 @@
 use crate::position::*;
-use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
+use crate::search::{CLOCK_START_BITS, HARD_DEADLINE_BITS, PONDER_HARD_MS, PONDER_SOFT_MS, iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
 use crate::book;
 use std::sync::atomic::Ordering;
 
@@ -184,8 +184,10 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     state.search.shared.new_generation();
 
     let mut max_depth = 32i32;
+    let mut node_limit = 0u64;
     let mut movetime_ms: Option<f64> = None;
     let mut infinite = false;
+    let mut ponder = false;
     let mut wtime_ms: Option<f64> = None;
     let mut btime_ms: Option<f64> = None;
     let mut winc_ms: Option<f64> = None;
@@ -202,6 +204,12 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
                 }
                 i += 2;
             }
+            "nodes" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    node_limit = v;
+                }
+                i += 2;
+            }
             "movetime" => {
                 if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
                     movetime_ms = Some(v);
@@ -210,6 +218,10 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
             }
             "infinite" => {
                 infinite = true;
+                i += 1;
+            }
+            "ponder" => {
+                ponder = true;
                 i += 1;
             }
             "wtime" => {
@@ -264,13 +276,14 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         // Leave a safety margin for GUI/pipe latency and never plan to use
         // more than a fraction of the clock, so low-time moves can't flag.
         const OVERHEAD_MS: f64 = 30.0;
-        let moves_left = movestogo.unwrap_or(20.0).clamp(1.0, 30.0);
-        let base = time_left / moves_left + inc * 0.75;
-        let hard = (base * 3.0).min(time_left * 0.45) - OVERHEAD_MS;
+        use crate::search::params::{TM_HARD, TM_INC, TM_MOVES, TM_SOFT};
+        let moves_left = movestogo.unwrap_or(TM_MOVES.get() as f64).clamp(1.0, 50.0);
+        let base = time_left / moves_left + inc * TM_INC.get() as f64 / 100.0;
+        let hard = (base * TM_HARD.get() as f64 / 100.0).min(time_left * 0.45) - OVERHEAD_MS;
         let hard = hard.max(5.0).min(HARD_CAP_MS);
         // Normally stop around here; the search stretches or shrinks this
         // depending on how settled the best move is.
-        soft_deadline_ms = now + (base * 0.65).min(hard);
+        soft_deadline_ms = now + (base * TM_SOFT.get() as f64 / 100.0).min(hard);
         now + hard
     } else if max_depth < 32 {
         // Pure fixed-depth search: no clock.
@@ -278,7 +291,17 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     } else {
         now + 8000.0_f64.min(HARD_CAP_MS)
     };
-    SOFT_DEADLINE_BITS.store(soft_deadline_ms.to_bits(), Ordering::Relaxed);
+    let mut deadline_ms = deadline_ms;
+    CLOCK_START_BITS.store(0, Ordering::SeqCst);
+    if ponder && time_left > 0.0 {
+        // Think without a clock until `ponderhit` says the guess was right.
+        PONDER_SOFT_MS.store((soft_deadline_ms - now).max(0.0).to_bits(), Ordering::SeqCst);
+        PONDER_HARD_MS.store((deadline_ms - now).to_bits(), Ordering::SeqCst);
+        soft_deadline_ms = 0.0;
+        deadline_ms = now + HARD_CAP_MS;
+    }
+    SOFT_DEADLINE_BITS.store(soft_deadline_ms.to_bits(), Ordering::SeqCst);
+    HARD_DEADLINE_BITS.store(deadline_ms.to_bits(), Ordering::SeqCst);
 
     // Opening book: bypass search entirely.
     if book::should_probe_book(&state.pos) {
@@ -289,6 +312,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         }
     }
 
+    crate::search::NODE_LIMIT.store(node_limit, Ordering::Relaxed);
     let limits = SearchLimits { max_depth, deadline_ms };
     let best_move = iterative_deepening(&mut state.pos, &mut state.search, limits, token, |line| send(line));
 
