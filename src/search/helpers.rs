@@ -24,7 +24,7 @@ pub(crate) fn score_from_tt(score: i32, ply: i32) -> i32 {
     }
 }
 
-pub(crate) fn is_insufficient_material(pos: &Position) -> bool {
+pub fn is_insufficient_material(pos: &Position) -> bool {
     let heavy = [PieceType::Pawn, PieceType::Rook, PieceType::Queen];
     if heavy.iter().any(|&pt| pos.pieces[0][pt as usize] | pos.pieces[1][pt as usize] != 0) {
         return false;

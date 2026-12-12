@@ -10,6 +10,7 @@
 
 mod helpers;
 pub mod params;
+pub use helpers::is_insufficient_material;
 mod iterative_deepening;
 mod negamax;
 mod ordering;
