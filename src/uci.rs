@@ -70,6 +70,14 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
             let cores_str = &format!("{:?}", std::thread::available_parallelism());
             send(&format!("info string THREAD_DEBUG threading={} cores={:?}", threading_str, cores_str));
         }
+        "evalfull" => {
+            let nnue_pos = crate::eval::to_nnue(&state.pos);
+            let v = crate::eval::nnue().map_or(0, |n| n.evaluate(&nnue_pos));
+            send(&format!("evalfull {v}"));
+        }
+        "evalraw" => {
+            send(&format!("evalraw {}", crate::eval::evaluate_raw(&mut state.pos)));
+        }
         "isready" => {
             send("readyok");
         }

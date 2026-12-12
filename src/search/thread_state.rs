@@ -19,6 +19,10 @@ pub struct Frame {
     pub killers: [Move; 2],
     /// The quiet move made from this ply, NULL for anything else.
     pub last_move: Move,
+    /// Reduction the move out of this ply was searched with, in plies.
+    pub reduction: i32,
+    /// Beta cutoffs seen at this ply.
+    pub cutoffs: i32,
 }
 
 pub struct ThreadLocalSearch {
@@ -43,13 +47,15 @@ pub struct ThreadLocalSearch {
     pub stopped: bool,
     pub deadline_ms: f64,
     pub helper: bool,
+    /// Null move pruning is off below this ply during its verification search.
+    pub nmp_min_ply: usize,
 }
 
 impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
             history: History::new(),
-            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL }; MAX_PLY + 4],
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0 }; MAX_PLY + 4],
             pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),
@@ -65,6 +71,7 @@ impl ThreadLocalSearch {
             stopped: false,
             deadline_ms: 0.0,
             helper: false,
+            nmp_min_ply: 0,
         }
     }
 

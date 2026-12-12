@@ -1,6 +1,7 @@
 pub mod nnue;
 pub mod bitboard;
 pub mod book;
+pub mod datagen;
 pub mod eval;
 pub mod movegen;
 pub mod position;

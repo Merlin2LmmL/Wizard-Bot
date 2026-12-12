@@ -87,6 +87,18 @@ pub(crate) fn negamax(
         && state.local.stack[ply - 2].static_eval != NO_EVAL
         && eval > state.local.stack[ply - 2].static_eval;
     state.local.stack[ply + 1].killers = [Move::NULL; 2];
+    state.local.stack[ply + 2].cutoffs = 0;
+    state.local.stack[ply].reduction = 0;
+    // Hindsight: judge the parent's reduction by what we see now.
+    if X_HIND.get() != 0 && !root && !in_check && !singular_search && state.local.stack[ply - 1].static_eval != NO_EVAL {
+        let delta = eval + state.local.stack[ply - 1].static_eval;
+        let parent_r = state.local.stack[ply - 1].reduction;
+        if parent_r >= HIND_UP.get() && delta < 0 {
+            depth += 1;
+        } else if depth >= 2 && parent_r > 0 && delta > HIND_DOWN.get() {
+            depth -= 1;
+        }
+    }
     // If our eval is far from what the opponent expected after their quiet
     // move, that move was better or worse than it looked.
     if !in_check && !singular_search && ply >= 1 {
@@ -131,6 +143,7 @@ pub(crate) fn negamax(
             && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
             && beta > -MATE_BOUND
             && ply > 0
+            && ply >= state.local.nmp_min_ply
             && state.local.stack[ply - 1].piece_to.is_some()
             && pos.non_pawn_king_material(pos.side_to_move)
         {
@@ -150,7 +163,22 @@ pub(crate) fn negamax(
                 return 0;
             }
             if score >= beta {
-                return if score >= MATE_BOUND { beta } else { score };
+                if score >= MATE_BOUND {
+                    return beta;
+                }
+                if X_NMPV.get() == 0 || depth < NMPV_DEPTH.get() || state.local.nmp_min_ply != 0 {
+                    return score;
+                }
+                // Deep cutoffs get verified by a search with null moves switched off.
+                state.local.nmp_min_ply = ply + 3 * (depth - r) as usize / 4;
+                let verified = negamax(pos, state, depth - r, beta - 1, beta, ply, false, Move::NULL);
+                state.local.nmp_min_ply = 0;
+                if state.local.stopped {
+                    return 0;
+                }
+                if verified >= beta {
+                    return score;
+                }
             }
         }
     }
@@ -259,8 +287,21 @@ pub(crate) fn negamax(
                 if lmr_depth <= 8 && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
                     continue;
                 }
-            } else if depth <= 8 && !see_ge(pos, m, -SEE_CAPTURE.get() * depth) {
-                continue;
+            } else {
+                if depth <= 8 && !see_ge(pos, m, -SEE_CAPTURE.get() * depth) {
+                    continue;
+                }
+                // Losing captures that can't lift the eval to alpha
+                if X_BNFP.get() != 0
+                    && depth <= 10
+                    && !in_check
+                    && !checks
+                    && !m.flag().is_promotion()
+                    && eval + BNFP_BASE.get() + BNFP_MUL.get() * depth + history / 64 <= alpha
+                    && !see_ge(pos, m, 0)
+                {
+                    continue;
+                }
             }
         }
 
@@ -268,7 +309,7 @@ pub(crate) fn negamax(
         let mut extension = 0;
         if !root && (ply as i32) < 2 * state.local.root_depth {
             if !singular_search
-                && depth >= 7
+                && depth >= if X_SING.get() != 0 { SING_MIN_DEPTH.get() } else { 7 }
                 && m.0 as u16 == tt_move
                 && tt.map_or(false, |e| e.depth >= depth - 3 && e.bound != Bound::Upper)
                 && tt_score.abs() < MATE_BOUND
@@ -282,9 +323,20 @@ pub(crate) fn negamax(
                     extension = 1;
                     if !is_pv && score < singular_beta - SING_DOUBLE.get() {
                         extension = 2;
+                        if X_SING.get() != 0 && score < singular_beta - SING_TRIPLE.get() {
+                            extension = 3;
+                        }
+                    }
+                } else if X_SING.get() != 0 {
+                    if score >= beta {
+                        // Other moves beat beta too: cut without searching them all.
+                        return (score * SING_MC_W.get() + beta * (10 - SING_MC_W.get())) / 10;
+                    } else if tt_score >= beta {
+                        extension = -SING_NEG_TT.get();
+                    } else if cut_node {
+                        extension = -SING_NEG_CUT.get();
                     }
                 } else if singular_beta >= beta {
-                    // Several moves beat beta: cut without searching them all.
                     return singular_beta;
                 } else if tt_score >= beta {
                     extension = -1;
@@ -292,6 +344,15 @@ pub(crate) fn negamax(
                 // the verification search used this ply's PV slot
                 state.local.pv_len[ply] = 0;
             } else if checks && see_ge(pos, m, 0) {
+                extension = 1;
+            } else if X_LDSE.get() != 0
+                && move_count == 0
+                && depth <= LDSE_DEPTH.get()
+                && !in_check
+                && cut_node
+                && !singular_search
+                && eval <= alpha - LDSE_MARGIN.get()
+            {
                 extension = 1;
             }
         }
@@ -332,9 +393,37 @@ pub(crate) fn negamax(
                 if checks || in_check {
                     r -= 1;
                 }
+                if X_LMR.get() != 0 {
+                    // finer terms in 1/256 plies, added to the base reduction
+                    let mut f = 0;
+                    if let Some(e) = tt {
+                        if tt_score <= alpha {
+                            f += LMR_TT_LE_ALPHA.get();
+                        }
+                        if e.depth < depth {
+                            f += LMR_TT_SHALLOW.get();
+                        }
+                    }
+                    if state.local.stack[ply + 1].cutoffs > 2 {
+                        f += LMR_CUTOFFS.get();
+                    }
+                    if !in_check && state.local.stack[ply].static_eval != NO_EVAL && ply >= 2 && state.local.stack[ply - 2].static_eval != NO_EVAL {
+                        let impr = eval - state.local.stack[ply - 2].static_eval;
+                        f -= (impr * LMR_IMPR.get() / 128).clamp(-60, 290);
+                    }
+                    if !in_check {
+                        f -= ((eval - raw_eval).abs() * LMR_CORR.get()).min(400);
+                    }
+                    if !is_pv && ply >= 1 && state.local.stack[ply - 1].reduction > r + 2 {
+                        f += LMR_PARENT.get();
+                    }
+                    r = ((r * 256 + f + 128) >> 8).max(0);
+                }
                 r = r.clamp(0, (new_depth - 1).max(0));
             }
+            state.local.stack[ply].reduction = r;
             score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, true, Move::NULL);
+            state.local.stack[ply].reduction = 0;
             if r > 0 && score > alpha {
                 // a surprisingly good reduced result earns a deeper re-search
                 let mut re_depth = new_depth;
@@ -376,6 +465,7 @@ pub(crate) fn negamax(
                     state.local.root_score = score;
                 }
                 if score >= beta {
+                    state.local.stack[ply].cutoffs += 1;
                     break;
                 }
             }
@@ -415,6 +505,19 @@ pub(crate) fn negamax(
         }
         for &c in &captures[..n_captures] {
             state.local.history.update_capture(pos, c, -bonus);
+        }
+    }
+
+    // A node that failed low says the opponent's previous quiet move was good.
+    if X_PRIOR.get() != 0 && best <= orig_alpha && ply >= 1 && !singular_search && (cut_node || is_pv) {
+        let before = state.local.stack[ply - 1];
+        if !before.last_move.is_null() {
+            let mut w = PRIOR_W.get();
+            if !in_check && best <= eval - PRIOR_DELTA.get() {
+                w += w / 2;
+            }
+            let bonus = history_bonus(depth) * w / 16;
+            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, bonus);
         }
     }
 

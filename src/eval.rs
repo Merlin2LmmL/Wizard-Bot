@@ -146,8 +146,7 @@ const MAX_PHASE: i32 = 24;
 // refresh_all_nnue_accumulators(), which need to build a fresh
 // nnue::position::Position whenever a king move forces a full accumulator
 // refresh for that perspective.
-#[cfg(test)]
-pub(crate) fn to_nnue(pos: &crate::position::Position) -> crate::nnue::position::Position {
+pub fn to_nnue(pos: &crate::position::Position) -> crate::nnue::position::Position {
     let mut board = [crate::nnue::position::NO_PIECE; 64];
     let mut king_square = [0u32; 2];
     for s in 0..64u8 {
@@ -261,6 +260,19 @@ fn classical_evaluate(pos: &Position) -> i32 {
     let mg_score = mg[stm] - mg[opp];
     let eg_score = eg[stm] - eg[opp];
     (mg_score * phase + eg_score * (MAX_PHASE - phase)) / MAX_PHASE
+}
+
+/// Network output in its own units (before the *100/328 scaling), for checking trained nets.
+pub fn evaluate_raw(pos: &mut Position) -> i32 {
+    match nnue() {
+        Some(evaluator) => {
+            pos.update_nnue();
+            let stm: u32 = if pos.side_to_move == Color::White { 0 } else { 1 };
+            let acc = pos.nnue.current();
+            evaluator.evaluate_with_accumulators(&acc[0], &acc[1], stm, pos.occ_all.count_ones())
+        }
+        None => 0,
+    }
 }
 
 /// Static evaluation in centipawns from the side to move's point of view.
