@@ -106,6 +106,19 @@ params! {
     PROBCUT_SORT = 0, 0, 1;
     PV_HIST = 8, 0, 32;
     TT_HIST = 8, 0, 32;
+    EVAL_MAT = 19, 0, 40;
+    OPTIMISM = 0, 0, 200;
+    THREAT_HIST = 1, 0, 1;
+    QS_BLEND = 0, 0, 16;
+    DRAW_JITTER = 1, 0, 1;
+    CORR_PRUNE = 20, 0, 64;
+    IMPR_PLY4 = 0, 0, 1;
+    TM_RAMP = 50, 0, 90;
+    TM_TREND = 20, 0, 60;
+    TM_NODE_BASE = 150, 100, 400;
+    TM_NODE_MUL = 100, 50, 300;
+    TM_NODE_MIN = 60, 30, 100;
+    TM_NODE_MAX = 140, 100, 300;
 }
 
 /// Sets the parameter called `name` (any letter case); false if there is none.

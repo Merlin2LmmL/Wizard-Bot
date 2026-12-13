@@ -1,5 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState};
+use super::params::{OPTIMISM, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -106,6 +107,8 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
 
     let mut score = 0;
     let mut stable = 0;
+    // running average of the iteration scores, seeded with the last search
+    let mut average = state.local.prev_score;
     for depth in 1..=max_depth.min(MAX_PLY as i32 - 8) {
         if depth > 1 && (STOP_FLAG.load(Ordering::Relaxed) || state.local.go_token != GO_TOKEN.load(Ordering::Relaxed)) {
             break;
@@ -118,6 +121,11 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         }
         state.local.root_depth = depth;
         let nodes_before = state.local.nodes;
+        let optimism = OPTIMISM.get();
+        if optimism != 0 {
+            let avg = average.clamp(-2000, 2000);
+            state.local.optimism = optimism * avg / (avg.abs() + 200);
+        }
 
         let mut delta = super::params::ASP_DELTA.get();
         let (mut alpha, mut beta) = if depth >= 5 {
@@ -160,6 +168,7 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         }
         let score_drop = score - result;
         score = result;
+        average = (average + score) / 2;
         stable = if best_move == previous_best { stable + 1 } else { 0 };
 
         let elapsed = (now_ms() - start).max(1.0);
@@ -188,12 +197,26 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         if soft > 0.0 && !state.local.helper && depth >= 5 {
             let effort = state.local.best_effort as f64 / (state.local.nodes - nodes_before).max(1) as f64;
             let stability = 1.4 - 0.1 * stable.min(7) as f64;
-            let falling = if score_drop > 25 { 1.3 } else { 1.0 };
-            let scale = stability * falling * (1.5 - effort).clamp(0.6, 1.4);
+            let trend = TM_TREND.get();
+            let falling = if trend != 0 {
+                // weigh the drop since our last move twice the drop since the
+                // last iteration; a rising score saves time
+                let since_last_move = (state.local.prev_score - score).clamp(-300, 300);
+                let drop = 2 * since_last_move + score_drop.clamp(-300, 300);
+                (1.0 + (drop * trend) as f64 / 3000.0).clamp(0.75, 1.5)
+            } else if score_drop > 25 {
+                1.3
+            } else {
+                1.0
+            };
+            let pct = |p: &super::params::Param| p.get() as f64 / 100.0;
+            let node_scale = (pct(&TM_NODE_BASE) - effort * pct(&TM_NODE_MUL)).clamp(pct(&TM_NODE_MIN), pct(&TM_NODE_MAX));
+            let scale = stability * falling * node_scale;
             if now_ms() - clock_start >= (soft - clock_start) * scale {
                 break;
             }
         }
     }
+    state.local.prev_score = score;
     best_move
 }

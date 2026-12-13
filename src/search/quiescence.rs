@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::{piece_to, MovePicker, PREV_PLIES};
-use super::params::{QS_CAPFUT, QS_FUT, QS_LMP};
+use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
+use super::params::{QS_BLEND, QS_CAPFUT, QS_FUT, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -57,7 +57,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     } else {
         raw_eval = tt.map_or_else(|| static_eval(pos), |e| e.eval);
         let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
-        best = state.local.history.corrected_eval(pos, raw_eval, last_moves);
+        best = state.local.history.corrected_eval(pos, raw_eval, last_moves) + state.local.optimism(pos);
         if let Some(e) = tt {
             let score = score_from_tt(e.score, ply as i32);
             let tighter = match e.bound {
@@ -70,6 +70,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
             }
         }
         if best >= beta {
+            best = blend_fail_high(best, beta);
             if tt.is_none() {
                 state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, Bound::Lower, 0, tt_pv);
             }
@@ -82,7 +83,8 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     let moves = list.as_mut_slice();
     let n = moves.len();
     let tt_move = tt.map_or(0, |e| e.best_move);
-    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES]);
+    let threats = if in_check { quiet_threats(pos) } else { 0 };
+    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES], threats);
 
     let futility_base = best + QS_FUT.get();
     let move_limit = QS_LMP.get();
@@ -144,7 +146,22 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
         }
     }
 
-    let bound = if best >= beta { Bound::Lower } else { Bound::Upper };
+    let bound = if best >= beta {
+        best = blend_fail_high(best, beta);
+        Bound::Lower
+    } else {
+        Bound::Upper
+    };
     state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, bound, best_move, tt_pv);
     best
+}
+
+/// Pulls a fail-high score part of the way back to beta: a capture sequence
+/// that beats beta by a lot usually does so by less once searched deeper.
+fn blend_fail_high(best: i32, beta: i32) -> i32 {
+    let w = QS_BLEND.get();
+    if w == 0 || best.abs() >= MATE_SCORE - 1000 || beta.abs() >= MATE_SCORE - 1000 {
+        return best;
+    }
+    best + (beta - best) * w / 16
 }

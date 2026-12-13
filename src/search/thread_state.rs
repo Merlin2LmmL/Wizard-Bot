@@ -1,7 +1,7 @@
 use super::ordering::History;
 use super::tt::SharedSearch;
 use super::{NODE_LIMIT, now_ms, GO_TOKEN, HARD_DEADLINE_BITS, HELPER_STOP, MAX_PLY, STOP_FLAG};
-use crate::position::Move;
+use crate::position::{Move, Position};
 use std::sync::atomic::Ordering;
 
 pub struct SearchLimits {
@@ -25,6 +25,8 @@ pub struct Frame {
     pub cutoffs: i32,
     /// The node at this ply is or was on a principal variation.
     pub tt_pv: bool,
+    /// Squares the opponent attacks, for the threat-aware quiet history.
+    pub threats: u64,
 }
 
 pub struct ThreadLocalSearch {
@@ -51,13 +53,17 @@ pub struct ThreadLocalSearch {
     pub helper: bool,
     /// Null move pruning is off below this ply during its verification search.
     pub nmp_min_ply: usize,
+    /// Eval bonus for the side to move at the root, from its recent scores.
+    pub optimism: i32,
+    /// Final score of the previous search, from the same side's view.
+    pub prev_score: i32,
 }
 
 impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
             history: History::new(),
-            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0, tt_pv: false }; MAX_PLY + 4],
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0, tt_pv: false, threats: 0 }; MAX_PLY + 4],
             pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),
@@ -74,7 +80,19 @@ impl ThreadLocalSearch {
             deadline_ms: 0.0,
             helper: false,
             nmp_min_ply: 0,
+            optimism: 0,
+            prev_score: 0,
         }
+    }
+
+    /// The root side's optimism as seen by the side to move in `pos`, larger
+    /// with more material on the board.
+    pub(crate) fn optimism(&self, pos: &Position) -> i32 {
+        if self.optimism == 0 {
+            return 0;
+        }
+        let o = self.optimism * (12 + super::material(pos)) / 216;
+        if pos.side_to_move.idx() == self.root_stm { o } else { -o }
     }
 
     /// Prefix `m` to the child's principal variation.
