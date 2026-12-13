@@ -83,7 +83,13 @@ pub(crate) fn draw_score(pos: &Position, state: &SearchState) -> Option<i32> {
     }
     if pos.halfmove_clock >= 100 || state.is_search_repetition(pos.zobrist_key, pos.halfmove_clock) {
         let contempt = super::CONTEMPT.load(std::sync::atomic::Ordering::Relaxed);
-        return Some(if pos.side_to_move.idx() == state.local.root_stm { -contempt } else { contempt });
+        let mut score = if pos.side_to_move.idx() == state.local.root_stm { -contempt } else { contempt };
+        if super::params::DRAW_JITTER.get() != 0 {
+            // +-1 by node count: with one fixed draw value the search tends
+            // to settle for the first repetition it finds
+            score += (state.local.nodes & 2) as i32 - 1;
+        }
+        return Some(score);
     }
     None
 }

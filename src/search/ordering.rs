@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, ORD_CHECK, ORD_THREAT, PAWN_HIST_W};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
 use std::mem::MaybeUninit;
 use crate::position::*;
 
@@ -14,7 +14,8 @@ pub(crate) const PREV_PLIES: usize = 3;
 
 /// All the move-ordering statistics one thread learns.
 pub struct History {
-    main: Box<[[[i16; 64]; 64]; 2]>,
+    /// [color][from attacked, to attacked][from][to]
+    main: Box<[[[[i16; 64]; 64]; 4]; 2]>,
     capture: Box<[[i16; 8]; PIECE_TO]>,
     /// [ply distance 1, 2, 4][previous piece-to][piece-to]
     continuation: Vec<i16>,
@@ -55,6 +56,29 @@ fn apply(entry: &mut i16, bonus: i32) {
     *entry = (v + bonus - v * bonus.abs() / MAX_HISTORY) as i16;
 }
 
+/// Which of the four main-history tables a quiet move uses: whether it
+/// leaves an attacked square and whether it lands on one.
+#[inline]
+fn threat_bucket(threats: Bitboard, m: Move) -> usize {
+    ((threats >> m.from_sq()) & 1) as usize * 2 + ((threats >> m.to_sq()) & 1) as usize
+}
+
+/// Every square the opponent attacks, or 0 while the threat-aware history
+/// is switched off.
+pub(crate) fn quiet_threats(pos: &Position) -> Bitboard {
+    if THREAT_HIST.get() == 0 {
+        return 0;
+    }
+    let them = pos.side_to_move.opponent();
+    let p = &pos.pieces[them.idx()];
+    let occ = pos.occ_all;
+    attacks_from(p[PieceType::Pawn as usize], |s| pawn_attacks(them == Color::White, s))
+        | attacks_from(p[PieceType::Knight as usize], knight_attacks)
+        | attacks_from(p[PieceType::Bishop as usize] | p[PieceType::Queen as usize], |s| bishop_attacks(s, occ))
+        | attacks_from(p[PieceType::Rook as usize] | p[PieceType::Queen as usize], |s| rook_attacks(s, occ))
+        | attacks_from(p[PieceType::King as usize], king_attacks)
+}
+
 #[inline]
 fn pawn_index(pos: &Position) -> usize {
     let w = pos.pieces[0][PieceType::Pawn as usize].wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -65,7 +89,7 @@ fn pawn_index(pos: &Position) -> usize {
 impl History {
     pub fn new() -> Self {
         History {
-            main: Box::new([[[0; 64]; 64]; 2]),
+            main: Box::new([[[[0; 64]; 64]; 4]; 2]),
             capture: Box::new([[0; 8]; PIECE_TO]),
             continuation: vec![0; PREV_PLIES * PIECE_TO * PIECE_TO],
             counter: Box::new([Move::NULL; PIECE_TO]),
@@ -81,10 +105,11 @@ impl History {
     }
 
     /// Combined quiet-move score. `prev` holds the piece-to indices of the
-    /// moves one, two and four plies back.
+    /// moves one, two and four plies back, `threats` the squares the
+    /// opponent attacks (0 when the threat-aware history is off).
     #[inline]
-    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES]) -> i32 {
-        let mut score = self.main[pos.side_to_move.idx()][m.from_sq() as usize][m.to_sq() as usize] as i32;
+    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], threats: Bitboard) -> i32 {
+        let mut score = self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize] as i32;
         let pt = piece_to(pos, m);
         let weights = [CONT1_W.get(), CONT2_W.get(), CONT4_W.get()];
         for (i, p) in prev.into_iter().enumerate() {
@@ -96,12 +121,12 @@ impl History {
     }
 
     /// Plain from-to history only (used to rate the opponent's last move).
-    pub(crate) fn update_main(&mut self, color: usize, m: Move, bonus: i32) {
-        apply(&mut self.main[color][m.from_sq() as usize][m.to_sq() as usize], bonus);
+    pub(crate) fn update_main(&mut self, color: usize, m: Move, threats: Bitboard, bonus: i32) {
+        apply(&mut self.main[color][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
     }
 
-    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], bonus: i32) {
-        apply(&mut self.main[pos.side_to_move.idx()][m.from_sq() as usize][m.to_sq() as usize], bonus);
+    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], threats: Bitboard, bonus: i32) {
+        apply(&mut self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
         let pt = piece_to(pos, m);
         for (i, p) in prev.into_iter().enumerate() {
             if let Some(p) = p {
@@ -201,18 +226,20 @@ pub(crate) struct MovePicker<'a> {
     tt_move: u16,
     killers: [Move; 2],
     prev: [Option<usize>; PREV_PLIES],
+    threats: Bitboard,
     next: usize,
     scored: bool,
 }
 
 impl<'a> MovePicker<'a> {
-    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES]) -> Self {
+    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES], threats: Bitboard) -> Self {
         MovePicker {
             moves,
             scores: [MaybeUninit::uninit(); MAX_MOVES],
             tt_move,
             killers,
             prev,
+            threats,
             next: 0,
             scored: false,
         }
@@ -249,7 +276,7 @@ impl<'a> MovePicker<'a> {
             } else if m == counter {
                 COUNTER
             } else {
-                let mut score = history.quiet(pos, m, self.prev);
+                let mut score = history.quiet(pos, m, self.prev, self.threats);
                 let piece = m.piece();
                 if threat_w != 0 {
                     let danger = match piece {

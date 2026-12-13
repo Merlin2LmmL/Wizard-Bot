@@ -1,5 +1,5 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::{piece_to, MovePicker, PREV_PLIES};
+use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
@@ -77,7 +77,7 @@ pub(crate) fn negamax(
                         if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
                         if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
                     ];
-                    state.local.history.update_quiet(pos, mv, prev, history_bonus(depth) * TT_HIST.get() / 16);
+                    state.local.history.update_quiet(pos, mv, prev, quiet_threats(pos), history_bonus(depth) * TT_HIST.get() / 16);
                 }
             }
             return tt_score;
@@ -95,13 +95,29 @@ pub(crate) fn negamax(
         tt.or(singular_info).map_or_else(|| static_eval(pos), |e| e.eval)
     };
     let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
-    let eval = if in_check { NO_EVAL } else { state.local.history.corrected_eval(pos, raw_eval, last_moves) };
+    // `correction` is what the correction history added to the raw eval
+    let (eval, correction) = if in_check {
+        (NO_EVAL, 0)
+    } else {
+        let corrected = state.local.history.corrected_eval(pos, raw_eval, last_moves);
+        (corrected + state.local.optimism(pos), corrected - raw_eval)
+    };
     state.local.stack[ply].static_eval = eval;
     state.local.stack[ply].tt_pv = tt_pv;
-    let improving = !in_check
-        && ply >= 2
-        && state.local.stack[ply - 2].static_eval != NO_EVAL
-        && eval > state.local.stack[ply - 2].static_eval;
+    let threats = quiet_threats(pos);
+    state.local.stack[ply].threats = threats;
+    // Our eval at the last node with the same side to move that wasn't in
+    // check: two plies back, or four if that one was.
+    let earlier_eval = if in_check {
+        None
+    } else if ply >= 2 && state.local.stack[ply - 2].static_eval != NO_EVAL {
+        Some(state.local.stack[ply - 2].static_eval)
+    } else if IMPR_PLY4.get() != 0 && ply >= 4 && state.local.stack[ply - 4].static_eval != NO_EVAL {
+        Some(state.local.stack[ply - 4].static_eval)
+    } else {
+        None
+    };
+    let improving = earlier_eval.map_or(false, |e| eval > e);
     state.local.stack[ply + 1].killers = [Move::NULL; 2];
     state.local.stack[ply + 2].cutoffs = 0;
     state.local.stack[ply].reduction = 0;
@@ -121,7 +137,7 @@ pub(crate) fn negamax(
         let before = state.local.stack[ply - 1];
         if !before.last_move.is_null() && before.static_eval != NO_EVAL {
             let bonus = (-EVALHIST_MUL.get() * (before.static_eval + eval) / 4).clamp(-EVALHIST_MAX.get(), EVALHIST_MAX.get());
-            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, bonus);
+            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, bonus);
         }
     }
 
@@ -144,7 +160,7 @@ pub(crate) fn negamax(
         if depth <= 8
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
-            && estimate - RFP_MARGIN.get() * (depth - improving as i32) >= beta
+            && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 >= beta
         {
             return (estimate + beta) / 2;
         }
@@ -220,7 +236,7 @@ pub(crate) fn negamax(
         let mut order = [Move::NULL; 64];
         let mut order_len = 0;
         if PROBCUT_SORT.get() != 0 {
-            let mut picker = MovePicker::new(noisy.as_mut_slice(), 0, [Move::NULL; 2], [None; PREV_PLIES]);
+            let mut picker = MovePicker::new(noisy.as_mut_slice(), 0, [Move::NULL; 2], [None; PREV_PLIES], threats);
             while let Some(m) = picker.next(pos, &state.local.history) {
                 if order_len < order.len() {
                     order[order_len] = m;
@@ -274,7 +290,7 @@ pub(crate) fn negamax(
         if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
     ];
     let killers = state.local.stack[ply].killers;
-    let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev);
+    let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev, threats);
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
     let orig_alpha = alpha;
@@ -298,7 +314,7 @@ pub(crate) fn negamax(
         let is_capture = m.flag().is_capture();
         let is_quiet = !is_capture && !m.flag().is_promotion();
         let checks = gives_check(pos, m, &check_ctx);
-        let history = if is_quiet { state.local.history.quiet(pos, m, prev) } else { state.local.history.capture(pos, m) };
+        let history = if is_quiet { state.local.history.quiet(pos, m, prev, threats) } else { state.local.history.capture(pos, m) };
 
         // Shallow pruning, once we have at least one non-losing line
         if !root && best > -MATE_BOUND && pos.non_pawn_king_material(pos.side_to_move) {
@@ -313,7 +329,9 @@ pub(crate) fn negamax(
                     continue;
                 }
                 // Futility pruning
-                if !in_check && lmr_depth <= 8 && eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth <= alpha {
+                // an eval the correction history had to move a lot is less trustworthy
+                let futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
+                if !in_check && lmr_depth <= 8 && futility <= alpha {
                     skip_quiets = true;
                     continue;
                 }
@@ -444,12 +462,11 @@ pub(crate) fn negamax(
                     if state.local.stack[ply + 1].cutoffs > 2 {
                         f += LMR_CUTOFFS.get();
                     }
-                    if !in_check && state.local.stack[ply].static_eval != NO_EVAL && ply >= 2 && state.local.stack[ply - 2].static_eval != NO_EVAL {
-                        let impr = eval - state.local.stack[ply - 2].static_eval;
-                        f -= (impr * LMR_IMPR.get() / 128).clamp(-60, 290);
+                    if let Some(e) = earlier_eval {
+                        f -= ((eval - e) * LMR_IMPR.get() / 128).clamp(-60, 290);
                     }
                     if !in_check {
-                        f -= ((eval - raw_eval).abs() * LMR_CORR.get()).min(400);
+                        f -= (correction.abs() * LMR_CORR.get()).min(400);
                     }
                     if !is_pv && ply >= 1 && state.local.stack[ply - 1].reduction > r + 2 {
                         f += LMR_PARENT.get();
@@ -541,9 +558,9 @@ pub(crate) fn negamax(
                 frame.killers[0] = best_move;
             }
             state.local.history.set_counter(prev[0], best_move);
-            state.local.history.update_quiet(pos, best_move, prev, bonus);
+            state.local.history.update_quiet(pos, best_move, prev, threats, bonus);
             for &q in &quiets[..n_quiets] {
-                state.local.history.update_quiet(pos, q, prev, -bonus);
+                state.local.history.update_quiet(pos, q, prev, threats, -bonus);
             }
         } else if best_move.flag().is_capture() {
             state.local.history.update_capture(pos, best_move, bonus);
@@ -555,7 +572,7 @@ pub(crate) fn negamax(
 
     // the best move of a PV node is worth remembering even without a cutoff
     if PV_HIST.get() != 0 && is_pv && best > orig_alpha && best < beta && !best_move.is_null() && !best_move.flag().is_capture() && !best_move.flag().is_promotion() {
-        state.local.history.update_quiet(pos, best_move, prev, history_bonus(depth) * PV_HIST.get() / 16);
+        state.local.history.update_quiet(pos, best_move, prev, threats, history_bonus(depth) * PV_HIST.get() / 16);
     }
 
     // A node that failed low says the opponent's previous quiet move was good.
@@ -567,7 +584,7 @@ pub(crate) fn negamax(
                 w += w / 2;
             }
             let bonus = history_bonus(depth) * w / 16;
-            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, bonus);
+            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, bonus);
         }
     }
 

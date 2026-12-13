@@ -87,9 +87,26 @@ pub(crate) fn lmr(depth: i32, move_count: i32) -> i32 {
     table[depth.clamp(0, 63) as usize][move_count.clamp(0, 63) as usize] as i32
 }
 
+/// Material on the board in pawns (both sides, 1/3/3/5/9), 78 at the start.
+pub(crate) fn material(pos: &Position) -> i32 {
+    const VALUES: [i32; 5] = [1, 3, 3, 5, 9];
+    let mut total = 0;
+    for (pt, value) in VALUES.iter().enumerate() {
+        total += value * (pos.pieces[0][pt] | pos.pieces[1][pt]).count_ones() as i32;
+    }
+    total
+}
+
 /// NNUE eval, faded towards a draw as the fifty-move counter runs up.
 pub(crate) fn static_eval(pos: &mut Position) -> i32 {
-    let v = evaluate(pos) * (200 - pos.halfmove_clock.min(100) as i32) / 200;
+    let mut v = evaluate(pos);
+    let mat_w = params::EVAL_MAT.get();
+    if mat_w != 0 {
+        // The same edge is worth more with many pieces left to convert it
+        // with, and less in thin endgames.
+        v += v * mat_w * (material(pos) - 48) / 4096;
+    }
+    let v = v * (200 - pos.halfmove_clock.min(100) as i32) / 200;
     v.clamp(-(MATE_SCORE - 2000), MATE_SCORE - 2000)
 }
 
