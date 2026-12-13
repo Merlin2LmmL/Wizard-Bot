@@ -18,13 +18,15 @@ pub struct TTEntry {
     /// Low 16 bits of the move (from, to, flag); 0 = no move.
     pub best_move: u16,
     pub generation: u8,
+    /// The position was on a principal variation when stored.
+    pub pv: bool,
 }
 
 // A slot is two atomic u64 words: `data` packs the entry and `check` is
 // key ^ data. A torn read (another thread wrote between our two loads)
 // fails the `check ^ data == key` test and is treated as a miss, so no
 // locks are needed.
-//   data: move:16 | score:16 | eval:16 | depth:8 | bound:2 | generation:6
+//   data: move:16 | score:16 | eval:16 | pv:1 | depth:7 | bound:2 | generation:6
 #[repr(C)]
 struct Slot {
     check: AtomicU64,
@@ -34,7 +36,7 @@ struct Slot {
 const EMPTY_DATA: u64 = 0;
 
 #[inline(always)]
-fn pack(depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, gen: u8) -> u64 {
+fn pack(depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, pv: bool, gen: u8) -> u64 {
     let b = match bound {
         Bound::Exact => 0u64,
         Bound::Lower => 1,
@@ -44,7 +46,8 @@ fn pack(depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, gen: u8
     ((best_move as u64) << 48)
         | ((score as i16 as u16 as u64) << 32)
         | ((eval as i16 as u16 as u64) << 16)
-        | (((depth + 1).clamp(1, 255) as u64) << 8)
+        | ((pv as u64) << 15)
+        | (((depth + 1).clamp(1, 127) as u64) << 8)
         | (b << 6)
         | (gen as u64 & 0x3F)
 }
@@ -55,13 +58,14 @@ fn unpack(d: u64) -> TTEntry {
         best_move: (d >> 48) as u16,
         score: (d >> 32) as u16 as i16 as i32,
         eval: (d >> 16) as u16 as i16 as i32,
-        depth: ((d >> 8) & 0xFF) as i32 - 1,
+        depth: ((d >> 8) & 0x7F) as i32 - 1,
         bound: match (d >> 6) & 3 {
             0 => Bound::Exact,
             1 => Bound::Lower,
             _ => Bound::Upper,
         },
         generation: (d & 0x3F) as u8,
+        pv: (d >> 15) & 1 != 0,
     }
 }
 
@@ -141,7 +145,7 @@ impl TranspositionTable {
         }
         None
     }
-    pub(crate) fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, mut best_move: u16) {
+    pub(crate) fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, mut best_move: u16, pv: bool) {
         let bucket = &self.buckets[self.bucket_idx(key)].0;
         let gen = self.generation.load(Ordering::Relaxed);
 
@@ -173,7 +177,7 @@ impl TranspositionTable {
                 replace = i;
             }
         }
-        let new = pack(depth, score, eval, bound, best_move, gen);
+        let new = pack(depth, score, eval, bound, best_move, pv, gen);
         let slot = &bucket[replace];
         slot.data.store(new, Ordering::Relaxed);
         slot.check.store(key ^ new, Ordering::Relaxed);
@@ -197,8 +201,8 @@ impl SharedSearch {
     pub fn probe(&self, key: u64) -> Option<TTEntry> {
         self.tt.probe(key)
     }
-    pub fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16) {
-        self.tt.store(key, depth, score, eval, bound, best_move);
+    pub fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, pv: bool) {
+        self.tt.store(key, depth, score, eval, bound, best_move, pv);
     }
     pub fn new_generation(&self) {
         self.tt.new_generation();

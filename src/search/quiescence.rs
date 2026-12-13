@@ -1,11 +1,11 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::{MovePicker, PREV_PLIES};
-use super::params::QS_FUT;
+use super::ordering::{piece_to, MovePicker, PREV_PLIES};
+use super::params::{QS_CAPFUT, QS_FUT, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
 use crate::eval::MATE_SCORE;
-use crate::movegen::{generate_legal_captures, generate_legal_moves, is_in_check, see_ge};
+use crate::movegen::{compute_checking_squares, generate_legal_captures, generate_legal_moves, gives_check, is_in_check, see_ge};
 use crate::position::*;
 
 /// Resolves captures (and check evasions) so the static eval is only taken in
@@ -25,6 +25,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
 
     let is_pv = beta - alpha > 1;
     let tt = state.shared.probe(pos.zobrist_key);
+    let tt_pv = is_pv || tt.map_or(false, |e| e.pv);
     if let Some(e) = tt {
         let score = score_from_tt(e.score, ply as i32);
         let usable = match e.bound {
@@ -55,7 +56,8 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
         best = -MATE_SCORE + ply as i32;
     } else {
         raw_eval = tt.map_or_else(|| static_eval(pos), |e| e.eval);
-        best = state.local.history.corrected_eval(pos, raw_eval);
+        let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
+        best = state.local.history.corrected_eval(pos, raw_eval, last_moves);
         if let Some(e) = tt {
             let score = score_from_tt(e.score, ply as i32);
             let tighter = match e.bound {
@@ -69,7 +71,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
         }
         if best >= beta {
             if tt.is_none() {
-                state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, Bound::Lower, 0);
+                state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, Bound::Lower, 0, tt_pv);
             }
             return best;
         }
@@ -83,12 +85,32 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES]);
 
     let futility_base = best + QS_FUT.get();
+    let move_limit = QS_LMP.get();
+    let capture_futility = QS_CAPFUT.get() != 0;
+    let check_ctx = if !in_check && (move_limit != 0 || capture_futility) { Some(compute_checking_squares(pos, pos.side_to_move)) } else { None };
+    let recapture_sq = if ply >= 1 { state.local.stack[ply - 1].piece_to.map(|pt| pt % 64) } else { None };
     let mut best_move = 0u16;
     let mut searched = 0;
     while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
             if !see_ge(pos, m, 0) {
                 continue;
+            }
+            if let Some(ctx) = &check_ctx {
+                if !m.flag().is_promotion() && !gives_check(pos, m, ctx) {
+                    // after the first few captures only recaptures are left
+                    if move_limit != 0 && searched >= move_limit && recapture_sq != Some(m.to_sq() as usize) {
+                        continue;
+                    }
+                    if capture_futility {
+                        let victim = if m.flag() == MoveFlag::EpCapture { PieceType::Pawn } else { m.captured() };
+                        let value = futility_base + piece_value(victim);
+                        if value <= alpha {
+                            best = best.max(value);
+                            continue;
+                        }
+                    }
+                }
             }
             if !m.flag().is_promotion() && futility_base <= alpha && !see_ge(pos, m, 1) {
                 best = best.max(futility_base);
@@ -99,6 +121,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
         }
         searched += 1;
 
+        state.local.stack[ply].piece_to = Some(piece_to(pos, m));
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
         state.shared.tt.prefetch(pos.zobrist_key);
@@ -122,6 +145,6 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     }
 
     let bound = if best >= beta { Bound::Lower } else { Bound::Upper };
-    state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, bound, best_move);
+    state.shared.store(pos.zobrist_key, 0, score_to_tt(best, ply as i32), raw_eval, bound, best_move, tt_pv);
     best
 }

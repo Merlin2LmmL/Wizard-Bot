@@ -93,6 +93,19 @@ params! {
     NMPV_DEPTH = 12, 8, 24;
     PRIOR_W = 22, 0, 60;
     PRIOR_DELTA = 48, 0, 200;
+    ORD_THREAT = 16, 0, 48;
+    ORD_CHECK = 0, 0, 24000;
+    CAP_ORD_W = 0, 0, 64;
+    TTPV_LMR = 256, 0, 768;
+    TTPV_RFP = 1, 0, 1;
+    QS_LMP = 0, 0, 8;
+    QS_CAPFUT = 0, 0, 1;
+    CORR_CONT_DIV = 32, 0, 96;
+    NMP_CUT = 0, 0, 1;
+    ASP_FH_RED = 0, 0, 4;
+    PROBCUT_SORT = 0, 0, 1;
+    PV_HIST = 8, 0, 32;
+    TT_HIST = 8, 0, 32;
 }
 
 /// Sets the parameter called `name` (any letter case); false if there is none.
