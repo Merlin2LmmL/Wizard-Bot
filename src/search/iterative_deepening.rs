@@ -125,18 +125,24 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         } else {
             (-MATE_SCORE, MATE_SCORE)
         };
+        // each fail high is re-searched a little shallower, a fail low resets that
+        let mut fail_high_red = 0;
         let result = loop {
             state.local.root_best = Move::NULL;
-            let result = negamax(pos, state, depth, alpha, beta, 0, false, Move::NULL);
+            let result = negamax(pos, state, (depth - fail_high_red).max(1), alpha, beta, 0, false, Move::NULL);
             if state.local.stopped {
                 break result;
             }
             if result <= alpha {
                 beta = (alpha + beta) / 2;
                 alpha = (result - delta).max(-MATE_SCORE);
+                fail_high_red = 0;
             } else if result >= beta {
                 beta = (result + delta).min(MATE_SCORE);
                 best_move = state.local.root_best;
+                if result.abs() < MATE_SCORE - 1000 {
+                    fail_high_red = (fail_high_red + 1).min(super::params::ASP_FH_RED.get());
+                }
             } else {
                 break result;
             }

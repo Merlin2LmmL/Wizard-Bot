@@ -1,5 +1,6 @@
-use crate::movegen::see_ge;
-use super::params::{CONT1_W, CONT2_W, CONT4_W, CORR_PAWN_DIV, CORR_PIECE_DIV, PAWN_HIST_W};
+use crate::bitboard::*;
+use crate::movegen::{compute_checking_squares, see_ge};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, ORD_CHECK, ORD_THREAT, PAWN_HIST_W};
 use std::mem::MaybeUninit;
 use crate::position::*;
 
@@ -22,6 +23,9 @@ pub struct History {
     pawn: Vec<i16>,
     /// Indexed by pawn structure, white pieces and black pieces.
     correction: Box<[[[i32; CORR_SIZE]; 2]; 3]>,
+    /// Eval correction keyed by the last two moves (piece-to two plies
+    /// back, piece-to one ply back).
+    cont_correction: Vec<i32>,
 }
 
 #[inline]
@@ -67,6 +71,7 @@ impl History {
             counter: Box::new([Move::NULL; PIECE_TO]),
             pawn: vec![0; PAWN_HIST * PIECE_TO],
             correction: Box::new([[[0; CORR_SIZE]; 2]; 3]),
+            cont_correction: vec![0; PIECE_TO * PIECE_TO],
         }
     }
 
@@ -126,19 +131,32 @@ impl History {
     }
 
     /// Static eval nudged by how far off it has been in similar positions.
-    pub(crate) fn corrected_eval(&self, pos: &Position, raw: i32) -> i32 {
+    /// `last_moves` is the piece-to of the moves two plies and one ply back.
+    pub(crate) fn corrected_eval(&self, pos: &Position, raw: i32, last_moves: Option<(usize, usize)>) -> i32 {
         let stm = pos.side_to_move.idx();
         let [pawns, white, black] = correction_indices(pos);
         let c = &self.correction;
-        raw + c[0][stm][pawns] / CORR_PAWN_DIV.get() + (c[1][stm][white] + c[2][stm][black]) / CORR_PIECE_DIV.get()
+        let mut eval = raw + c[0][stm][pawns] / CORR_PAWN_DIV.get() + (c[1][stm][white] + c[2][stm][black]) / CORR_PIECE_DIV.get();
+        if let Some((a, b)) = last_moves {
+            if CORR_CONT_DIV.get() != 0 {
+                eval += self.cont_correction[a * PIECE_TO + b] / CORR_CONT_DIV.get();
+            }
+        }
+        eval
     }
 
-    pub(crate) fn update_correction(&mut self, pos: &Position, diff: i32, depth: i32) {
+    pub(crate) fn update_correction(&mut self, pos: &Position, diff: i32, depth: i32, last_moves: Option<(usize, usize)>) {
         let bonus = (diff * depth / 8).clamp(-256, 256);
         let stm = pos.side_to_move.idx();
         for (table, index) in self.correction.iter_mut().zip(correction_indices(pos)) {
             let e = &mut table[stm][index];
             *e += bonus - *e * bonus.abs() / 1024;
+        }
+        if let Some((a, b)) = last_moves {
+            if CORR_CONT_DIV.get() != 0 {
+                let e = &mut self.cont_correction[a * PIECE_TO + b];
+                *e += bonus - *e * bonus.abs() / 1024;
+            }
         }
     }
 }
@@ -148,6 +166,31 @@ const KILLER_1: i32 = 1 << 22;
 const KILLER_2: i32 = KILLER_1 - 1;
 const COUNTER: i32 = KILLER_1 - 2;
 const BAD_CAPTURE: i32 = -(1 << 24);
+/// Ordering bonus for moving a piece out of reach of a cheaper attacker
+/// (and the same penalty for moving it into reach of one), by piece type.
+const THREAT_VALUE: [i32; 6] = [0, 8192, 8192, 12288, 16384, 0];
+
+fn attacks_from(mut pieces: Bitboard, attacks: impl Fn(u8) -> Bitboard) -> Bitboard {
+    let mut all = 0;
+    while pieces != 0 {
+        all |= attacks(pop_lsb(&mut pieces));
+    }
+    all
+}
+
+/// Squares the opponent attacks with pawns, with pawns or minors, and with
+/// anything up to a rook.
+fn enemy_threats(pos: &Position) -> [Bitboard; 3] {
+    let them = pos.side_to_move.opponent();
+    let p = &pos.pieces[them.idx()];
+    let occ = pos.occ_all;
+    let pawns = attacks_from(p[PieceType::Pawn as usize], |s| pawn_attacks(them == Color::White, s));
+    let minors = pawns
+        | attacks_from(p[PieceType::Knight as usize], knight_attacks)
+        | attacks_from(p[PieceType::Bishop as usize], |s| bishop_attacks(s, occ));
+    let rooks = minors | attacks_from(p[PieceType::Rook as usize], |s| rook_attacks(s, occ));
+    [pawns, minors, rooks]
+}
 
 /// Picks the best remaining move on demand, so a node that cuts off early
 /// never scores (or sorts) the rest. The TT move is handed out before any
@@ -177,6 +220,11 @@ impl<'a> MovePicker<'a> {
 
     fn score_rest(&mut self, pos: &Position, history: &History) {
         let counter = history.counter(self.prev[0]);
+        let threat_w = ORD_THREAT.get();
+        let threats = if threat_w != 0 { enemy_threats(pos) } else { [0; 3] };
+        let check_bonus = ORD_CHECK.get();
+        let check_squares = if check_bonus != 0 { Some(compute_checking_squares(pos, pos.side_to_move)) } else { None };
+        let cap_w = CAP_ORD_W.get();
         for i in self.next..self.moves.len() {
             let m = self.moves[i];
             let flag = m.flag();
@@ -184,7 +232,8 @@ impl<'a> MovePicker<'a> {
                 1 << 30
             } else if flag.is_capture() || flag == MoveFlag::PromoQ {
                 let victim = if flag.is_capture() { piece_value(m.captured()) } else { 0 };
-                let order = victim * 16 + history.capture(pos, m) / 8;
+                let capture_hist = if cap_w != 0 { history.capture(pos, m) * cap_w / 16 } else { history.capture(pos, m) / 8 };
+                let order = victim * 16 + capture_hist;
                 let good = !flag.is_promotion() || flag.promo_piece() == PieceType::Queen;
                 if good && see_ge(pos, m, -50) {
                     GOOD_CAPTURE + order
@@ -200,7 +249,37 @@ impl<'a> MovePicker<'a> {
             } else if m == counter {
                 COUNTER
             } else {
-                history.quiet(pos, m, self.prev)
+                let mut score = history.quiet(pos, m, self.prev);
+                let piece = m.piece();
+                if threat_w != 0 {
+                    let danger = match piece {
+                        PieceType::Knight | PieceType::Bishop => threats[0],
+                        PieceType::Rook => threats[1],
+                        PieceType::Queen => threats[2],
+                        _ => 0,
+                    };
+                    let value = THREAT_VALUE[piece as usize] * threat_w / 16;
+                    if danger & bit(m.from_sq()) != 0 {
+                        score += value;
+                    }
+                    if danger & bit(m.to_sq()) != 0 {
+                        score -= value;
+                    }
+                }
+                if let Some(cs) = &check_squares {
+                    let checking = match piece {
+                        PieceType::Pawn => cs.pawn,
+                        PieceType::Knight => cs.knight,
+                        PieceType::Bishop => cs.bishop,
+                        PieceType::Rook => cs.rook,
+                        PieceType::Queen => cs.queen,
+                        _ => 0,
+                    };
+                    if checking & bit(m.to_sq()) != 0 && see_ge(pos, m, -75) {
+                        score += check_bonus;
+                    }
+                }
+                score
             };
             self.scores[i] = MaybeUninit::new(score);
         }

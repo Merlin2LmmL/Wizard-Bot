@@ -23,6 +23,8 @@ pub struct Frame {
     pub reduction: i32,
     /// Beta cutoffs seen at this ply.
     pub cutoffs: i32,
+    /// The node at this ply is or was on a principal variation.
+    pub tt_pv: bool,
 }
 
 pub struct ThreadLocalSearch {
@@ -55,7 +57,7 @@ impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
             history: History::new(),
-            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0 }; MAX_PLY + 4],
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0, tt_pv: false }; MAX_PLY + 4],
             pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),

@@ -1,5 +1,5 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::{piece_to, MovePicker};
+use super::ordering::{piece_to, MovePicker, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
@@ -68,20 +68,36 @@ pub(crate) fn negamax(
             Bound::Upper => tt_score <= alpha,
         };
         if !is_pv && e.depth >= depth && usable && pos.halfmove_clock < 90 {
+            // a quiet move that was good enough to cut here earns history
+            if TT_HIST.get() != 0 && tt_move != 0 && tt_score >= beta {
+                let mv = Move(tt_move as u32);
+                if !mv.flag().is_capture() && !mv.flag().is_promotion() {
+                    let prev = [
+                        if ply >= 1 { state.local.stack[ply - 1].piece_to } else { None },
+                        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
+                        if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
+                    ];
+                    state.local.history.update_quiet(pos, mv, prev, history_bonus(depth) * TT_HIST.get() / 16);
+                }
+            }
             return tt_score;
         }
     }
 
     // In a singular search the caller's node data (stack, TT) is reused.
     let singular_info = if singular_search { state.shared.probe(pos.zobrist_key) } else { None };
+    // a singular search keeps the flag of the node it was started from
+    let mut tt_pv = if singular_search { state.local.stack[ply].tt_pv } else { is_pv || tt.map_or(false, |e| e.pv) };
     let in_check = is_in_check(pos, pos.side_to_move);
     let raw_eval = if in_check {
         0
     } else {
         tt.or(singular_info).map_or_else(|| static_eval(pos), |e| e.eval)
     };
-    let eval = if in_check { NO_EVAL } else { state.local.history.corrected_eval(pos, raw_eval) };
+    let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
+    let eval = if in_check { NO_EVAL } else { state.local.history.corrected_eval(pos, raw_eval, last_moves) };
     state.local.stack[ply].static_eval = eval;
+    state.local.stack[ply].tt_pv = tt_pv;
     let improving = !in_check
         && ply >= 2
         && state.local.stack[ply - 2].static_eval != NO_EVAL
@@ -125,7 +141,11 @@ pub(crate) fn negamax(
         }
 
         // Reverse futility pruning
-        if depth <= 8 && beta.abs() < MATE_BOUND && estimate - RFP_MARGIN.get() * (depth - improving as i32) >= beta {
+        if depth <= 8
+            && beta.abs() < MATE_BOUND
+            && !(tt_pv && TTPV_RFP.get() != 0)
+            && estimate - RFP_MARGIN.get() * (depth - improving as i32) >= beta
+        {
             return (estimate + beta) / 2;
         }
 
@@ -139,6 +159,7 @@ pub(crate) fn negamax(
 
         // Null move pruning
         if depth >= 3
+            && (cut_node || NMP_CUT.get() == 0)
             && estimate >= beta
             && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
             && beta > -MATE_BOUND
@@ -196,7 +217,23 @@ pub(crate) fn negamax(
     {
         let mut noisy = MoveList::new();
         generate_legal_captures(pos, &mut noisy);
-        for &m in noisy.as_slice() {
+        let mut order = [Move::NULL; 64];
+        let mut order_len = 0;
+        if PROBCUT_SORT.get() != 0 {
+            let mut picker = MovePicker::new(noisy.as_mut_slice(), 0, [Move::NULL; 2], [None; PREV_PLIES]);
+            while let Some(m) = picker.next(pos, &state.local.history) {
+                if order_len < order.len() {
+                    order[order_len] = m;
+                    order_len += 1;
+                }
+            }
+        } else {
+            for &m in noisy.as_slice().iter().take(order.len()) {
+                order[order_len] = m;
+                order_len += 1;
+            }
+        }
+        for &m in &order[..order_len] {
             if !see_ge(pos, m, probcut_beta - eval) {
                 continue;
             }
@@ -214,7 +251,7 @@ pub(crate) fn negamax(
                 return 0;
             }
             if score >= probcut_beta {
-                state.shared.store(pos.zobrist_key, depth - 3, score_to_tt(score, ply as i32), raw_eval, Bound::Lower, m.0 as u16);
+                state.shared.store(pos.zobrist_key, depth - 3, score_to_tt(score, ply as i32), raw_eval, Bound::Lower, m.0 as u16, tt_pv);
                 return score - (probcut_beta - beta);
             }
         }
@@ -417,6 +454,10 @@ pub(crate) fn negamax(
                     if !is_pv && ply >= 1 && state.local.stack[ply - 1].reduction > r + 2 {
                         f += LMR_PARENT.get();
                     }
+                    // nodes that were on the PV before deserve a closer look
+                    if tt_pv {
+                        f -= TTPV_LMR.get();
+                    }
                     r = ((r * 256 + f + 128) >> 8).max(0);
                 }
                 r = r.clamp(0, (new_depth - 1).max(0));
@@ -512,6 +553,11 @@ pub(crate) fn negamax(
         }
     }
 
+    // the best move of a PV node is worth remembering even without a cutoff
+    if PV_HIST.get() != 0 && is_pv && best > orig_alpha && best < beta && !best_move.is_null() && !best_move.flag().is_capture() && !best_move.flag().is_promotion() {
+        state.local.history.update_quiet(pos, best_move, prev, history_bonus(depth) * PV_HIST.get() / 16);
+    }
+
     // A node that failed low says the opponent's previous quiet move was good.
     if X_PRIOR.get() != 0 && best <= orig_alpha && ply >= 1 && !singular_search && (cut_node || is_pv) {
         let before = state.local.stack[ply - 1];
@@ -544,10 +590,15 @@ pub(crate) fn negamax(
             && !(bound == Bound::Lower && best <= eval)
             && !(bound == Bound::Upper && best >= eval)
         {
-            state.local.history.update_correction(pos, best - eval, depth);
+            state.local.history.update_correction(pos, best - eval, depth, last_moves);
+        }
+        // A fail-low reached from a PV-ish parent stays marked, so a later
+        // visit doesn't reduce it like an ordinary node.
+        if bound == Bound::Upper && move_count > 2 && ply >= 1 && state.local.stack[ply - 1].tt_pv {
+            tt_pv = true;
         }
         let stored_move = if best_move.is_null() { 0 } else { best_move.0 as u16 };
-        state.shared.store(pos.zobrist_key, depth, score_to_tt(best, ply as i32), raw_eval, bound, stored_move);
+        state.shared.store(pos.zobrist_key, depth, score_to_tt(best, ply as i32), raw_eval, bound, stored_move, tt_pv);
     }
 
     best
