@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wizardbot_engine::book;
-use wizardbot_engine::movegen::{generate_legal_moves, is_in_check, see};
+use wizardbot_engine::movegen::{attackers_of, generate_legal_moves, is_in_check, see};
 use wizardbot_engine::position::{Color, Move, MoveFlag, MoveList, PieceType, Position};
 use wizardbot_engine::search::{
     iterative_deepening, SearchLimits, SearchState, HARD_DEADLINE_BITS, HASH_MB, THREADS,
@@ -70,7 +70,31 @@ struct Choice {
     effort: f64,
 }
 
+/// Leanings that stay the same for a whole game, so no two games feel alike.
+struct Style {
+    aggression: f64,
+    trading: f64,
+    flank: f64,
+    favourite: [f64; 6],
+}
+
+impl Style {
+    fn new(rng: &mut Rng) -> Self {
+        let mut favourite = [0.0; 6];
+        for f in &mut favourite {
+            *f = 8.0 * rng.normal();
+        }
+        Style {
+            aggression: 0.4 + 1.2 * rng.next(),
+            trading: 2.0 * rng.next() - 0.5,
+            flank: 2.0 * rng.next(),
+            favourite,
+        }
+    }
+}
+
 struct Human {
+    style: Style,
     elo: i32,
     timing: bool,
     rng: Rng,
@@ -113,48 +137,66 @@ impl Human {
         score
     }
 
-    /// How natural a move looks before calculating anything.
-    fn instinct(&self, pos: &Position, m: Move) -> f64 {
+    /// What the move does for someone going by general principles, in
+    /// centipawns. Not always right, which is the point.
+    fn habits(&self, pos: &Position, m: Move) -> f64 {
         let (from, to) = (m.from_sq(), m.to_sq());
-        let forward = if pos.side_to_move == Color::White {
-            (to / 8) as i32 - (from / 8) as i32
-        } else {
-            (from / 8) as i32 - (to / 8) as i32
-        };
+        let white = pos.side_to_move == Color::White;
+        let rank = |s: u8| if white { s / 8 } else { 7 - s / 8 };
+        let file = |s: u8| (s % 8) as usize;
+        let forward = rank(to) as i32 - rank(from) as i32;
         let opening = pos.ply() < 20;
-        let mut w: f64 = 1.0;
-        if m.flag().is_capture() {
-            w *= 1.8;
-            if self.recapture == Some(to) {
-                w *= 2.5;
+        let novice = 1.0 - self.skill();
+        let style = &self.style;
+
+        let mut v = 4.0 * forward as f64 * style.aggression;
+        match m.piece() {
+            PieceType::Knight | PieceType::Bishop if opening => {
+                if rank(from) == 0 {
+                    v += 45.0;
+                }
+                if rank(to) == 0 {
+                    v -= 50.0;
+                }
             }
+            PieceType::Pawn => {
+                if opening && (file(from) == 3 || file(from) == 4) {
+                    v += 35.0;
+                }
+                if file(from) == 0 || file(from) == 7 {
+                    v += 25.0 * novice * style.flank - 10.0;
+                }
+                if opening && (file(from) == 5 || file(from) == 6) {
+                    v -= 15.0;
+                }
+            }
+            PieceType::Queen if opening => v += 40.0 * novice * style.aggression - 30.0,
+            PieceType::Rook if opening => v -= 20.0,
+            PieceType::King if !matches!(m.flag(), MoveFlag::KingCastle | MoveFlag::QueenCastle) => {
+                if pos.ply() < 50 {
+                    v -= 60.0;
+                }
+            }
+            _ => {}
         }
-        if m.flag().is_promotion() {
-            w *= if m.flag().promo_piece() == PieceType::Queen { 3.0 } else { 0.1 };
+        if matches!(m.flag(), MoveFlag::KingCastle | MoveFlag::QueenCastle) {
+            v += 70.0;
+        }
+        if matches!(m.piece(), PieceType::Knight) && (file(to) == 0 || file(to) == 7) {
+            v -= 25.0;
+        }
+        if m.flag().is_capture() {
+            v += 25.0 * style.trading;
+            if self.recapture == Some(to) {
+                v += 30.0;
+            }
         }
         let mut next = pos.clone();
         next.make_move(m);
         if is_in_check(&next, next.side_to_move) {
-            w *= 1.5;
+            v += 35.0 * novice * style.aggression;
         }
-        match forward {
-            f if f > 0 => w *= 1.2,
-            f if f < 0 => w *= 0.7,
-            _ => {}
-        }
-        if matches!(m.flag(), MoveFlag::KingCastle | MoveFlag::QueenCastle) {
-            w *= 2.5;
-        } else if m.piece() == PieceType::King && opening {
-            w *= 0.3;
-        }
-        if opening && matches!(m.piece(), PieceType::Knight | PieceType::Bishop) && from / 8 % 7 == 0 {
-            w *= 1.6;
-        }
-        // moving something to where it can simply be taken is noticed early on
-        if !m.flag().is_capture() && see(pos, m) < 0 {
-            w *= 0.35;
-        }
-        w
+        v + style.favourite[m.piece() as usize % 6]
     }
 
     fn book_choice(&mut self, pos: &Position) -> Option<Choice> {
@@ -188,42 +230,56 @@ impl Human {
 
         let skill = self.skill();
         let depth = 1 + (skill * 7.0).round() as i32;
-        let scores: Vec<i32> = moves
-            .iter()
-            .map(|&m| {
-                let mut next = pos.clone();
-                next.make_move(m);
-                -self.evaluate(&next, (depth - 1).max(1))
-            })
-            .collect();
-        let best = *scores.iter().max()?;
-        let instinct_power = 1.0 - 0.6 * skill;
-        let instincts: Vec<f64> = moves.iter().map(|&m| self.instinct(pos, m).powf(instinct_power)).collect();
-
-        // Now and then the reply is simply not seen: the move gets chosen for
-        // how it looks. Far more common for beginners and in a time scramble.
-        let blunder_chance = (0.14 * (1.0 - skill).powf(2.0) + 0.006) * pressure;
-        let index = if best < MATE - 100 && self.rng.next() < blunder_chance {
-            let weights: Vec<f64> = instincts.iter().map(|w| w.powi(2)).collect();
-            self.rng.pick(&weights)
+        let before = material(pos);
+        // Captures on offer right now are never missed; what gets missed are
+        // threats and the tactics a move or two further on.
+        let immediate: Vec<i32> = moves.iter().map(|&m| exchange_value(pos, m) - before).collect();
+        let free_gain = *immediate.iter().max()?;
+        // Occasionally an attack that is already on the board is forgotten.
+        let forgotten = if self.rng.next() < (0.12 * (1.0 - skill).powf(1.5) + 0.01) * pressure {
+            let attacked = attacked_pieces(pos);
+            (!attacked.is_empty()).then(|| attacked[(self.rng.next() * attacked.len() as f64) as usize])
         } else {
-            // typical error size in centipawns, 160 at the bottom down to 10
-            let spread = 160.0 * (10.0f64 / 160.0).powf(skill) * pressure;
-            let weights: Vec<f64> = scores
-                .iter()
-                .zip(&instincts)
-                .map(|(&s, &w)| {
-                    let mut loss = (best - s).min(2000) as f64;
-                    // a won or lost game is judged less precisely
-                    loss /= 1.0 + (best.abs().min(1000) as f64) / 500.0;
-                    w * (-loss / spread).exp()
-                })
-                .collect();
-            // short mates get spotted
-            match scores.iter().position(|&s| s >= MATE - 2) {
-                Some(mate) if self.rng.next() < 0.6 + 0.4 * skill => mate,
-                _ => self.rng.pick(&weights),
+            None
+        };
+
+        let mut scores = Vec::with_capacity(moves.len());
+        let mut gains = Vec::with_capacity(moves.len());
+        let mut values = Vec::with_capacity(moves.len());
+        for (i, &m) in moves.iter().enumerate() {
+            let mut next = pos.clone();
+            next.make_move(m);
+            scores.push(-self.evaluate(&next, (depth - 1).max(1)));
+
+            let mut gain = immediate[i];
+            if let Some(square) = forgotten.filter(|&s| s != m.from_sq() && free_gain < 200) {
+                gain = gain_overlooking(&next, square) - before;
+            } else if self.rng.next() < (0.15 + 0.85 * skill) / pressure {
+                gain = gain.min(two_move_value(&next) - before);
             }
+            if self.rng.next() < 0.75 + 0.25 * skill && allows_mate(&next) {
+                gain = -MATE;
+            }
+            gains.push(gain);
+        }
+        let best = *scores.iter().max()?;
+
+        // The better the player, the more the engine's judgement of the
+        // position counts and the less general habits and fancies do.
+        let insight = 0.08 + 0.92 * skill * skill;
+        for (i, &m) in moves.iter().enumerate() {
+            let positional = (scores[i] - best).max(-600) as f64;
+            let whim = self.rng.normal() * 30.0 * (1.0 - skill);
+            let habits = self.habits(pos, m) * (1.0 - 0.8 * skill);
+            values.push(gains[i] as f64 + insight * positional + habits + whim);
+        }
+        let top = values.iter().cloned().fold(f64::MIN, f64::max);
+        let spread = (28.0 - 20.0 * skill) * pressure;
+        let weights: Vec<f64> = values.iter().map(|v| ((v - top) / spread).exp()).collect();
+
+        let index = match scores.iter().position(|&s| s >= MATE - 2) {
+            Some(mate) if self.rng.next() < 0.85 + 0.15 * skill => mate,
+            _ => self.rng.pick(&weights),
         };
 
         // think longer when several moves compete, less when one stands out
@@ -328,6 +384,129 @@ fn capture_square(position_command: &str) -> Option<u8> {
     before.pos.piece_at(to).map(|_| to)
 }
 
+fn material(pos: &Position) -> i32 {
+    let mut total = 0;
+    for square in 0..64 {
+        if let Some((color, piece)) = pos.piece_at(square) {
+            let value = match piece {
+                PieceType::Pawn => 100,
+                PieceType::Knight => 320,
+                PieceType::Bishop => 330,
+                PieceType::Rook => 500,
+                PieceType::Queen => 900,
+                _ => 0,
+            };
+            total += if color == pos.side_to_move { value } else { -value };
+        }
+    }
+    total
+}
+
+/// Material for the side to move once the sensible captures have happened.
+fn settle(pos: &mut Position, mut alpha: i32, beta: i32) -> i32 {
+    let stand = material(pos);
+    if stand >= beta {
+        return stand;
+    }
+    alpha = alpha.max(stand);
+    let mut list = MoveList::new();
+    generate_legal_moves(pos, &mut list);
+    for &m in list.as_slice() {
+        if !(m.flag().is_capture() || m.flag().is_promotion()) || see(pos, m) < 0 {
+            continue;
+        }
+        pos.make_move(m);
+        let score = -settle(pos, -beta, -alpha);
+        pos.unmake_move(m);
+        if score >= beta {
+            return score;
+        }
+        alpha = alpha.max(score);
+    }
+    alpha
+}
+
+/// Material for the mover after playing `m` and the exchanges it starts.
+fn exchange_value(pos: &Position, m: Move) -> i32 {
+    let mut next = pos.clone();
+    next.make_move(m);
+    -settle(&mut next, -MATE, MATE)
+}
+
+/// Own knights, bishops, rooks and pawns the opponent is attacking.
+fn attacked_pieces(pos: &Position) -> Vec<u8> {
+    let occupied = (0..64).filter(|&s| pos.piece_at(s).is_some()).fold(0u64, |b, s| b | 1 << s);
+    let us = pos.side_to_move;
+    (0..64)
+        .filter(|&s| {
+            matches!(pos.piece_at(s), Some((c, p)) if c == us && !matches!(p, PieceType::King | PieceType::Queen))
+                && attackers_of(pos, us.opponent(), s, occupied) != 0
+        })
+        .collect()
+}
+
+/// Material for the mover, not noticing that the piece on `square` can be
+/// taken. `pos` has the opponent to move.
+fn gain_overlooking(pos: &Position, square: u8) -> i32 {
+    let mut theirs = pos.clone();
+    let mut list = MoveList::new();
+    generate_legal_moves(&theirs, &mut list);
+    let mut best = material(&theirs);
+    for &m in list.as_slice() {
+        if m.flag().is_capture() && m.to_sq() != square && see(&theirs, m) >= 0 {
+            theirs.make_move(m);
+            best = best.max(-settle(&mut theirs, -MATE, MATE));
+            theirs.unmake_move(m);
+        }
+    }
+    -best
+}
+
+/// Like `exchange_value`, but also sees what the opponent's next move can
+/// set up: forks, skewers, discovered attacks. `pos` has the opponent to move.
+fn two_move_value(pos: &Position) -> i32 {
+    let mut theirs = pos.clone();
+    let mut list = MoveList::new();
+    generate_legal_moves(&theirs, &mut list);
+    let mut best = MATE;
+    for &reply in list.as_slice() {
+        theirs.make_move(reply);
+        let mut answers = MoveList::new();
+        generate_legal_moves(&theirs, &mut answers);
+        let mut answer = -MATE;
+        for &a in answers.as_slice() {
+            theirs.make_move(a);
+            answer = answer.max(-settle(&mut theirs, -best, -answer));
+            theirs.unmake_move(a);
+            // already good enough that this reply is no worry
+            if answer >= best {
+                break;
+            }
+        }
+        if answers.as_slice().is_empty() {
+            answer = if is_in_check(&theirs, theirs.side_to_move) { -MATE } else { 0 };
+        }
+        theirs.unmake_move(reply);
+        best = best.min(answer);
+    }
+    best
+}
+
+/// Whether the side to move can mate at once.
+fn allows_mate(pos: &Position) -> bool {
+    let mut next = pos.clone();
+    let mut list = MoveList::new();
+    generate_legal_moves(&next, &mut list);
+    list.as_slice().iter().any(|&m| {
+        next.make_move(m);
+        let mut answers = MoveList::new();
+        generate_legal_moves(&next, &mut answers);
+        let mate = answers.as_slice().is_empty() && is_in_check(&next, next.side_to_move);
+        next.unmake_move(m);
+        mate
+    })
+}
+
 fn main() {
     HASH_MB.store(16, Ordering::SeqCst);
     THREADS.store(1, Ordering::SeqCst);
@@ -345,7 +524,9 @@ fn main() {
     });
 
     let mut engine = EngineState::new();
-    let mut human = Human { elo: 1400, timing: true, rng: Rng::new(), search: SearchState::new(), recapture: None };
+    let mut rng = Rng::new();
+    let style = Style::new(&mut rng);
+    let mut human = Human { style, elo: 1400, timing: true, rng, search: SearchState::new(), recapture: None };
     while let Ok(line) = input.recv() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.first().copied() {
@@ -369,6 +550,7 @@ fn main() {
             Some("ucinewgame") => {
                 human.search = SearchState::new();
                 human.recapture = None;
+                human.style = Style::new(&mut human.rng);
                 handle_uci_line(&mut engine, &line, |_| {});
             }
             Some("position") => {
