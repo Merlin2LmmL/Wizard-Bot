@@ -116,6 +116,8 @@ params! {
     TM_RAMP = 50, 0, 90;
     TM_MOVES0 = 32, 10, 60;
     TM_LAT = 150, 0, 500;
+    TM_OPP = 40, 0, 100;
+    TM_EVEN = 40, 0, 100;
     TM_TREND = 20, 0, 60;
     TM_NODE_BASE = 150, 100, 400;
     TM_NODE_MUL = 100, 50, 300;
