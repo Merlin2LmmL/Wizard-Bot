@@ -27,7 +27,7 @@ params! {
     FH_BLEND = 0, 0, 1;
     ALPHA_RED = 1, 0, 2;
     TM_MOVES = 20, 8, 50;
-    TM_SOFT = 150, 25, 160;
+    TM_SOFT = 120, 25, 160;
     TM_HARD = 300, 150, 600;
     TM_INC = 75, 25, 100;
     HIST_BONUS_MUL = 191, 60, 400;
