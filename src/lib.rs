@@ -3,6 +3,8 @@ pub mod bitboard;
 pub mod book;
 pub mod datagen;
 pub mod eval;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod human;
 pub mod movegen;
 pub mod position;
 pub mod search;

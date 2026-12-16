@@ -26,6 +26,10 @@ pub struct EngineState {
     pub pos: Position,
     pub search: SearchState,
     pub book_rng: book::BookRng,
+    /// Square of the last move if it captured, for the limited-strength player.
+    last_capture: Option<u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub human: crate::human::Human,
 }
 
 impl EngineState {
@@ -34,6 +38,9 @@ impl EngineState {
             pos: Position::startpos(),
             search: SearchState::new(),
             book_rng: book::BookRng::new_seeded(&Position::startpos()),
+            last_capture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            human: crate::human::Human::new(),
         }
     }
 }
@@ -56,6 +63,13 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
             send("option name Hash type spin default 256 min 1 max 32768");
             send("option name Threads type spin default 0 min 0 max 512");
             send("option name Contempt type spin default 0 min 0 max 200");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use crate::human::{MAX_ELO, MIN_ELO};
+                send("option name UCI_LimitStrength type check default false");
+                send(&format!("option name UCI_Elo type spin default 1500 min {MIN_ELO} max {MAX_ELO}"));
+                send("option name HumanTiming type check default true");
+            }
             for &(name, _, default, min, max) in crate::search::params::ALL {
                 send(&format!("option name {name} type spin default {default} min {min} max {max}"));
             }
@@ -85,6 +99,8 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
             GO_TOKEN.fetch_add(1, Ordering::SeqCst);
             state.pos = Position::startpos();
             state.search = SearchState::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            state.human.new_game();
         }
         "position" => {
             GO_TOKEN.fetch_add(1, Ordering::SeqCst);
@@ -112,6 +128,21 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
 /// `setoption name <Name> value <V>`; only Hash and Threads are used.
 fn handle_setoption(state: &mut EngineState, line: &str) {
     let words: Vec<&str> = line.split_whitespace().collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let [_, "name", option, "value", v] = words.as_slice() {
+        let human = &mut state.human;
+        match option.to_ascii_lowercase().as_str() {
+            "uci_limitstrength" => return human.enabled = *v == "true",
+            "humantiming" => return human.timing = *v == "true",
+            "uci_elo" => {
+                if let Ok(elo) = v.parse::<i32>() {
+                    human.elo = elo.clamp(crate::human::MIN_ELO, crate::human::MAX_ELO);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let name = words.iter().position(|&w| w == "name").map(|i| words[i + 1..].iter().take_while(|&&w| w != "value").copied().collect::<Vec<_>>().join(" "));
     let value = words.iter().position(|&w| w == "value").and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
     match (name.as_deref().map(str::to_ascii_lowercase).as_deref(), value) {
@@ -154,6 +185,7 @@ fn handle_position<'a, I: Iterator<Item = &'a str>>(state: &mut EngineState, par
     };
 
     state.pos = new_pos;
+    state.last_capture = None;
 
     if idx < tokens.len() && tokens[idx] == "moves" {
         idx += 1;
@@ -165,6 +197,7 @@ fn handle_position<'a, I: Iterator<Item = &'a str>>(state: &mut EngineState, par
             for &m in list.as_slice() {
                 if m.to_uci() == uci {
                     state.pos.make_move(m);
+                    state.last_capture = m.flag().is_capture().then(|| m.to_sq());
                     applied = true;
                     break;
                 }
@@ -258,6 +291,19 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
                 i += 1;
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.human.enabled {
+        let white = state.pos.side_to_move == Color::White;
+        let clock = crate::human::Clock {
+            time_left: if white { wtime_ms } else { btime_ms },
+            inc: if white { winc_ms } else { binc_ms }.unwrap_or(0.0),
+            movetime: movetime_ms,
+        };
+        CLOCK_START_BITS.store(0, Ordering::SeqCst);
+        state.human.go(&state.pos, state.last_capture, &clock, ponder, &mut send);
+        return;
     }
 
     const HARD_CAP_MS: f64 = 20.0 * 60.0 * 1000.0;

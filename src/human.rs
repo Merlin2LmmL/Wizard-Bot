@@ -1,25 +1,21 @@
-//! A weaker, human-like WizardBot. It looks only a few plies ahead, picks
-//! among the reasonable moves the way a person tends to, sometimes overlooks
-//! the reply, and spends its clock unevenly.
-//!
-//!   setoption name UCI_Elo value 600..2500   playing strength
-//!   setoption name HumanTiming value false   answer at once
+//! Limited strength (UCI_LimitStrength): a weaker, human-like player on top of
+//! the normal search. It looks only a few plies ahead, picks among the
+//! reasonable moves the way a person tends to, sometimes overlooks the reply,
+//! and spends its clock unevenly.
 
-use std::io::{self, BufRead};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wizardbot_engine::book;
-use wizardbot_engine::movegen::{attackers_of, generate_legal_moves, is_in_check, see};
-use wizardbot_engine::position::{Color, Move, MoveFlag, MoveList, PieceType, Position};
-use wizardbot_engine::search::{
-    iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HARD_DEADLINE_BITS, HASH_MB, THREADS,
+use crate::book;
+use crate::movegen::{attackers_of, generate_legal_moves, is_in_check, see};
+use crate::position::{Color, Move, MoveFlag, MoveList, PieceType, Position};
+use crate::search::{
+    iterative_deepening, SearchLimits, SearchState, CLOCK_START_BITS, GO_TOKEN, HARD_DEADLINE_BITS,
+    HASH_MB, NODE_LIMIT, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS,
 };
-use wizardbot_engine::uci::{handle_uci_line, EngineState};
 
-const MIN_ELO: i32 = 600;
-const MAX_ELO: i32 = 2500;
+pub const MIN_ELO: i32 = 600;
+pub const MAX_ELO: i32 = 2500;
 const MATE: i32 = 30000;
 
 /// (requested rating, rating the traits are tuned for), measured in games
@@ -61,10 +57,10 @@ impl Rng {
 }
 
 #[derive(Default)]
-struct Clock {
-    time_left: Option<f64>,
-    inc: f64,
-    movetime: Option<f64>,
+pub struct Clock {
+    pub time_left: Option<f64>,
+    pub inc: f64,
+    pub movetime: Option<f64>,
 }
 
 struct Choice {
@@ -98,17 +94,30 @@ impl Style {
     }
 }
 
-struct Human {
+pub struct Human {
+    pub enabled: bool,
+    pub elo: i32,
+    /// Spend time like a person instead of answering at once.
+    pub timing: bool,
     style: Style,
-    elo: i32,
-    timing: bool,
     rng: Rng,
-    search: SearchState,
+    search: Option<SearchState>,
     /// Square the opponent just captured on, if the last move was a capture.
     recapture: Option<u8>,
 }
 
 impl Human {
+    pub fn new() -> Self {
+        let mut rng = Rng::new();
+        let style = Style::new(&mut rng);
+        Human { enabled: false, elo: 1500, timing: true, style, rng, search: None, recapture: None }
+    }
+
+    pub fn new_game(&mut self) {
+        self.search = None;
+        self.style = Style::new(&mut self.rng);
+    }
+
     /// A trait's value at the current rating, given what it is for a
     /// beginner, a 1500 player and a 2500 player.
     fn level(&self, beginner: f64, club: f64, master: f64) -> f64 {
@@ -139,7 +148,14 @@ impl Human {
         let limits = SearchLimits { max_depth: depth, deadline_ms: f64::MAX };
         let mut score = 0;
         let token = GO_TOKEN.load(Ordering::SeqCst);
-        iterative_deepening(&mut pos.clone(), &mut self.search, limits, token, |line: &str| {
+        let search = self.search.get_or_insert_with(|| {
+            // shallow searches get by with a small table
+            let hash = HASH_MB.swap(16, Ordering::SeqCst);
+            let search = SearchState::new();
+            HASH_MB.store(hash, Ordering::SeqCst);
+            search
+        });
+        iterative_deepening(&mut pos.clone(), search, limits, token, |line: &str| {
             let mut words = line.split_whitespace();
             while let Some(word) = words.next() {
                 if word == "score" {
@@ -247,7 +263,9 @@ impl Human {
             }
         }
 
-        let mut depth = self.level(1.0, 4.0, 10.0).round() as i32;
+        // a fractional depth is reached some of the time
+        let wanted = self.level(1.0, 4.0, 10.0);
+        let mut depth = wanted as i32 + (self.rng.next() < wanted.fract()) as i32;
         // Even good players calculate less when they don't see why they should,
         // or have no time to.
         if pressure > 1.0 {
@@ -343,29 +361,21 @@ impl Human {
         time.max(reaction).min(left * 0.12 + clock.inc * 0.5).min(left * 0.5)
     }
 
-    /// Returns false if the engine was told to quit while thinking.
-    fn go(&mut self, pos: &Position, line: &str, input: &Receiver<String>) -> bool {
-        let white = pos.side_to_move == Color::White;
-        let mut clock = Clock::default();
-        let mut words = line.split_whitespace();
-        while let Some(word) = words.next() {
-            let mut value = || words.next().and_then(|v| v.parse::<f64>().ok());
-            match word {
-                "wtime" if white => clock.time_left = value(),
-                "btime" if !white => clock.time_left = value(),
-                "winc" if white => clock.inc = value().unwrap_or(0.0),
-                "binc" if !white => clock.inc = value().unwrap_or(0.0),
-                "movetime" => clock.movetime = value(),
-                _ => {}
+    /// Picks a move, takes its time over it and reports it.
+    pub fn go<F: FnMut(&str)>(&mut self, pos: &Position, recapture: Option<u8>, clock: &Clock, ponder: bool, send: &mut F) {
+        if ponder {
+            // no pondering: wait for the opponent to actually move
+            while CLOCK_START_BITS.load(Ordering::SeqCst) == 0 && !STOP_FLAG.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
-        // no pondering: wait for the opponent to actually move
-        if line.split_whitespace().any(|w| w == "ponder") {
-            match input.recv() {
-                Ok(reply) if reply != "quit" => {}
-                _ => return false,
-            }
-        }
+        self.recapture = recapture;
+
+        // these searches are bounded by depth alone, on one thread
+        HARD_DEADLINE_BITS.store(f64::MAX.to_bits(), Ordering::SeqCst);
+        SOFT_DEADLINE_BITS.store(0, Ordering::SeqCst);
+        NODE_LIMIT.store(0, Ordering::SeqCst);
+        let threads = THREADS.swap(1, Ordering::SeqCst);
 
         let started = Instant::now();
         let pressure = match clock.time_left {
@@ -373,17 +383,16 @@ impl Human {
             Some(left) if left < 30_000.0 => 1.3,
             _ => 1.0,
         };
-        let Some(choice) = self.choose(pos, pressure) else {
-            println!("bestmove 0000");
-            return true;
+        let choice = self.choose(pos, pressure);
+        THREADS.store(threads, Ordering::SeqCst);
+        let Some(choice) = choice else {
+            send("bestmove 0000");
+            return;
         };
-        let mut quit = false;
         if self.timing {
-            let wait = Duration::from_millis(self.think_time(pos, &clock, choice.effort) as u64);
-            match input.recv_timeout(wait.saturating_sub(started.elapsed())) {
-                Ok(line) => quit = line == "quit",
-                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait.saturating_sub(started.elapsed())),
-                Err(RecvTimeoutError::Timeout) => {}
+            let wait = Duration::from_millis(self.think_time(pos, clock, choice.effort) as u64);
+            while started.elapsed() < wait && !STOP_FLAG.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         if let Some(score) = choice.score {
@@ -392,24 +401,11 @@ impl Human {
             } else {
                 format!("cp {score}")
             };
-            println!("info depth {} score {} time {} pv {}", choice.depth, score, started.elapsed().as_millis(), choice.mv);
+            let time = started.elapsed().as_millis();
+            send(&format!("info depth {} score {score} time {time} pv {}", choice.depth, choice.mv));
         }
-        println!("bestmove {}", choice.mv);
-        !quit
+        send(&format!("bestmove {}", choice.mv));
     }
-}
-
-/// Square of the last move if it captured something.
-fn capture_square(position_command: &str) -> Option<u8> {
-    let (head, last) = position_command.trim_end().rsplit_once(' ')?;
-    if !position_command.contains(" moves ") {
-        return None;
-    }
-    let mut before = EngineState::new();
-    handle_uci_line(&mut before, head.trim_end_matches(" moves"), |_| {});
-    let last = last.as_bytes();
-    let to = (last.get(2)? - b'a') + 8 * (last.get(3)? - b'1');
-    before.pos.piece_at(to).map(|_| to)
 }
 
 fn material(pos: &Position) -> i32 {
@@ -533,65 +529,4 @@ fn allows_mate(pos: &Position) -> bool {
         next.unmake_move(m);
         mate
     })
-}
-
-fn main() {
-    HASH_MB.store(16, Ordering::SeqCst);
-    THREADS.store(1, Ordering::SeqCst);
-    // the search is bounded by depth only; clock handling happens here
-    HARD_DEADLINE_BITS.store(f64::MAX.to_bits(), Ordering::SeqCst);
-
-    let (tx, input) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line.trim().to_string()).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut engine = EngineState::new();
-    let mut rng = Rng::new();
-    let style = Style::new(&mut rng);
-    let mut human = Human { style, elo: 1400, timing: true, rng, search: SearchState::new(), recapture: None };
-    while let Ok(line) = input.recv() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.first().copied() {
-            Some("uci") => {
-                println!("id name WizardBot Human");
-                println!("id author Merlin2LmmL");
-                println!("option name UCI_Elo type spin default 1400 min {MIN_ELO} max {MAX_ELO}");
-                println!("option name HumanTiming type check default true");
-                println!("uciok");
-            }
-            Some("isready") => println!("readyok"),
-            Some("setoption") => match words.as_slice() {
-                [_, "name", "UCI_Elo", "value", v] => {
-                    if let Ok(elo) = v.parse::<i32>() {
-                        human.elo = elo.clamp(MIN_ELO, MAX_ELO);
-                    }
-                }
-                [_, "name", "HumanTiming", "value", v] => human.timing = *v == "true",
-                _ => {}
-            },
-            Some("ucinewgame") => {
-                human.search = SearchState::new();
-                human.recapture = None;
-                human.style = Style::new(&mut human.rng);
-                handle_uci_line(&mut engine, &line, |_| {});
-            }
-            Some("position") => {
-                handle_uci_line(&mut engine, &line, |_| {});
-                human.recapture = capture_square(&line);
-            }
-            Some("go") => {
-                if !human.go(&engine.pos, &line, &input) {
-                    break;
-                }
-            }
-            Some("quit") => break,
-            _ => {}
-        }
-    }
 }
