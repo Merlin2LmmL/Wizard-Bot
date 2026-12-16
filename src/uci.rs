@@ -276,13 +276,23 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         // Leave a safety margin for GUI/pipe latency and never plan to use
         // more than a fraction of the clock, so low-time moves can't flag.
         const OVERHEAD_MS: f64 = 30.0;
-        use crate::search::params::{TM_HARD, TM_INC, TM_LAT, TM_MOVES, TM_MOVES0, TM_RAMP, TM_SOFT};
+        use crate::search::params::{TM_HARD, TM_INC, TM_LAT, TM_MOVES, TM_MOVES0, TM_OPP, TM_RAMP, TM_SOFT};
         // Without an increment the clock only shrinks, so plan for a longer
         // game, and keep back what every move costs in transmission delay.
         let planned = if inc > 0.0 { TM_MOVES.get() } else { TM_MOVES0.get() } as f64;
         let moves_left = movestogo.unwrap_or(planned).clamp(1.0, 50.0);
         let usable = (time_left - TM_LAT.get() as f64 * moves_left).max(time_left * 0.5);
-        let base = usable / moves_left + inc * TM_INC.get() as f64 / 100.0;
+        let mut base = usable / moves_left;
+        if TM_OPP.get() != 0 {
+            // A clock lead can be turned into thinking time and a deficit
+            // asks for speed, within modest limits.
+            let their_time = if state.pos.side_to_move == Color::White { btime_ms } else { wtime_ms };
+            if let Some(theirs) = their_time.filter(|t| *t > 0.0) {
+                let lead = (time_left / theirs).ln().clamp(-1.0, 1.0);
+                base *= (1.0 + lead * TM_OPP.get() as f64 / 100.0).clamp(0.7, 1.5);
+            }
+        }
+        base += inc * TM_INC.get() as f64 / 100.0;
         let hard = (base * TM_HARD.get() as f64 / 100.0).min(time_left * 0.45) - OVERHEAD_MS;
         let hard = hard.max(5.0).min(HARD_CAP_MS);
         // Normally stop around here; the search stretches or shrinks this

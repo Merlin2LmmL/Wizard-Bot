@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState};
-use super::params::{OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
+use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -218,7 +218,15 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
             let node_scale = (pct(&TM_NODE_BASE) - effort * pct(&TM_NODE_MUL)).clamp(pct(&TM_NODE_MIN), pct(&TM_NODE_MAX));
             // the lead swapping between root moves inside an iteration
             let instability = 1.0 + (changes * TM_BMC.get() as f64 / 100.0).min(1.0);
-            let scale = stability * falling * node_scale * instability;
+            // balanced positions are where extra thought pays off, clearly
+            // decided ones can be played faster
+            let even = if TM_EVEN.get() != 0 {
+                let closeness = 1.0 - (score.abs() as f64 / 150.0).min(2.0);
+                1.0 + closeness * TM_EVEN.get() as f64 / 100.0 * 0.5
+            } else {
+                1.0
+            };
+            let scale = stability * falling * node_scale * instability * even.clamp(0.7, 1.4);
             if now_ms() - clock_start >= (soft - clock_start) * scale {
                 break;
             }
