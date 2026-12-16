@@ -42,7 +42,8 @@ fn quick_score(pos: &Position) -> i32 {
         deadline_ms: crate::search::now_ms() + 90.0,
     };
     let mut score = 0;
-    crate::search::iterative_deepening(&mut temp_pos, &mut temp_state, limits, 0, |line: &str| {
+    let token = crate::search::GO_TOKEN.load(std::sync::atomic::Ordering::SeqCst);
+    crate::search::iterative_deepening(&mut temp_pos, &mut temp_state, limits, token, |line: &str| {
         let mut words = line.split_whitespace();
         while let Some(word) = words.next() {
             if word == "score" {
