@@ -22,6 +22,11 @@ const MIN_ELO: i32 = 600;
 const MAX_ELO: i32 = 2500;
 const MATE: i32 = 30000;
 
+/// (requested rating, rating the traits are tuned for), measured in games
+/// against Stockfish's limited strength. Below 1500 is not measured.
+const CALIBRATION: [(f64, f64); 5] =
+    [(600.0, 600.0), (1500.0, 1310.0), (1850.0, 1800.0), (2245.0, 2100.0), (2500.0, 2320.0)];
+
 struct Rng(u64);
 
 impl Rng {
@@ -107,12 +112,19 @@ impl Human {
     /// A trait's value at the current rating, given what it is for a
     /// beginner, a 1500 player and a 2500 player.
     fn level(&self, beginner: f64, club: f64, master: f64) -> f64 {
-        let elo = self.elo as f64;
+        let elo = self.tuned_elo();
         if elo < 1500.0 {
             beginner + (club - beginner) * (elo - MIN_ELO as f64) / (1500.0 - MIN_ELO as f64)
         } else {
             club + (master - club) * (elo - 1500.0) / 1000.0
         }
+    }
+
+    fn tuned_elo(&self) -> f64 {
+        let elo = self.elo as f64;
+        let i = CALIBRATION.iter().position(|&(asked, _)| elo <= asked).unwrap_or(4).max(1);
+        let ((a0, t0), (a1, t1)) = (CALIBRATION[i - 1], CALIBRATION[i]);
+        t0 + (t1 - t0) * (elo - a0) / (a1 - a0)
     }
 
     fn evaluate(&mut self, pos: &Position, depth: i32) -> i32 {
