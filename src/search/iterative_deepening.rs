@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState};
-use super::params::{OPTIMISM, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
+use super::params::{OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -46,6 +46,7 @@ pub fn iterative_deepening<F: FnMut(&str)>(
     local.stopped = false;
     local.nodes = 0;
     local.root_moves = moves;
+    local.history.clear_low_ply();
     // Keys of earlier game positions, for repetition detection.
     local.rep_stack.clear();
     local.rep_stack.extend(pos.undo_stack.iter().map(|u| u.prev_zobrist));
@@ -107,6 +108,8 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
 
     let mut score = 0;
     let mut stable = 0;
+    // root best-move changes, halved every iteration
+    let mut changes = 0.0;
     // running average of the iteration scores, seeded with the last search
     let mut average = state.local.prev_score;
     for depth in 1..=max_depth.min(MAX_PLY as i32 - 8) {
@@ -120,6 +123,7 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
             }
         }
         state.local.root_depth = depth;
+        state.local.best_changes = 0;
         let nodes_before = state.local.nodes;
         let optimism = OPTIMISM.get();
         if optimism != 0 {
@@ -170,6 +174,7 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         score = result;
         average = (average + score) / 2;
         stable = if best_move == previous_best { stable + 1 } else { 0 };
+        changes = changes / 2.0 + state.local.best_changes as f64;
 
         let elapsed = (now_ms() - start).max(1.0);
         let nodes = state.local.nodes + state.shared.nodes_aggregate.load(Ordering::Relaxed);
@@ -211,7 +216,9 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
             };
             let pct = |p: &super::params::Param| p.get() as f64 / 100.0;
             let node_scale = (pct(&TM_NODE_BASE) - effort * pct(&TM_NODE_MUL)).clamp(pct(&TM_NODE_MIN), pct(&TM_NODE_MAX));
-            let scale = stability * falling * node_scale;
+            // the lead swapping between root moves inside an iteration
+            let instability = 1.0 + (changes * TM_BMC.get() as f64 / 100.0).min(1.0);
+            let scale = stability * falling * node_scale * instability;
             if now_ms() - clock_start >= (soft - clock_start) * scale {
                 break;
             }

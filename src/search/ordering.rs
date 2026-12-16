@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
 use std::mem::MaybeUninit;
 use crate::position::*;
 
@@ -11,6 +11,8 @@ const CORR_SIZE: usize = 16384;
 const PAWN_HIST: usize = 512;
 /// Piece-to of the moves 1, 2 and 4 plies back feed the quiet history.
 pub(crate) const PREV_PLIES: usize = 3;
+/// Plies near the root that keep their own from-to history.
+pub(crate) const LOW_PLIES: usize = 4;
 
 /// All the move-ordering statistics one thread learns.
 pub struct History {
@@ -27,6 +29,9 @@ pub struct History {
     /// Eval correction keyed by the last two moves (piece-to two plies
     /// back, piece-to one ply back).
     cont_correction: Vec<i32>,
+    /// [ply][from][to] for the first few plies, cleared every search: the
+    /// moves that matter close to the root differ from the tree average.
+    low_ply: Box<[[[i16; 64]; 64]; LOW_PLIES]>,
 }
 
 #[inline]
@@ -96,6 +101,7 @@ impl History {
             pawn: vec![0; PAWN_HIST * PIECE_TO],
             correction: Box::new([[[0; CORR_SIZE]; 2]; 3]),
             cont_correction: vec![0; PIECE_TO * PIECE_TO],
+            low_ply: Box::new([[[0; 64]; 64]; LOW_PLIES]),
         }
     }
 
@@ -134,6 +140,27 @@ impl History {
             }
         }
         apply(&mut self.pawn[pawn_index(pos) % PAWN_HIST * PIECE_TO + pt], bonus);
+    }
+
+    /// Continuation entries only, for a move whose reduced search failed high.
+    pub(crate) fn update_continuation(&mut self, prev: [Option<usize>; PREV_PLIES], pt: usize, bonus: i32) {
+        for (i, p) in prev.into_iter().enumerate() {
+            if let Some(p) = p {
+                apply(&mut self.continuation[Self::cont_index(i, p, pt)], bonus);
+            }
+        }
+    }
+
+    pub(crate) fn low_ply(&self, ply: usize, m: Move) -> i32 {
+        self.low_ply[ply][m.from_sq() as usize][m.to_sq() as usize] as i32
+    }
+
+    pub(crate) fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {
+        apply(&mut self.low_ply[ply][m.from_sq() as usize][m.to_sq() as usize], bonus);
+    }
+
+    pub(crate) fn clear_low_ply(&mut self) {
+        self.low_ply.iter_mut().for_each(|t| *t = [[0; 64]; 64]);
     }
 
     #[inline]
@@ -227,12 +254,14 @@ pub(crate) struct MovePicker<'a> {
     killers: [Move; 2],
     prev: [Option<usize>; PREV_PLIES],
     threats: Bitboard,
+    /// Distance from the root, for the low-ply history.
+    ply: usize,
     next: usize,
     scored: bool,
 }
 
 impl<'a> MovePicker<'a> {
-    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES], threats: Bitboard) -> Self {
+    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES], threats: Bitboard, ply: usize) -> Self {
         MovePicker {
             moves,
             scores: [MaybeUninit::uninit(); MAX_MOVES],
@@ -240,6 +269,7 @@ impl<'a> MovePicker<'a> {
             killers,
             prev,
             threats,
+            ply,
             next: 0,
             scored: false,
         }
@@ -252,6 +282,7 @@ impl<'a> MovePicker<'a> {
         let check_bonus = ORD_CHECK.get();
         let check_squares = if check_bonus != 0 { Some(compute_checking_squares(pos, pos.side_to_move)) } else { None };
         let cap_w = CAP_ORD_W.get();
+        let low_ply_w = if self.ply < LOW_PLIES { LOW_PLY_W.get() } else { 0 };
         for i in self.next..self.moves.len() {
             let m = self.moves[i];
             let flag = m.flag();
@@ -277,6 +308,9 @@ impl<'a> MovePicker<'a> {
                 COUNTER
             } else {
                 let mut score = history.quiet(pos, m, self.prev, self.threats);
+                if low_ply_w != 0 {
+                    score += history.low_ply(self.ply, m) * low_ply_w / 16;
+                }
                 let piece = m.piece();
                 if threat_w != 0 {
                     let danger = match piece {

@@ -46,6 +46,8 @@ pub struct ThreadLocalSearch {
     pub root_stm: usize,
     /// Nodes spent on the current best root move, for time management.
     pub best_effort: u64,
+    /// How often another root move took over the lead this iteration.
+    pub best_changes: u32,
     pub nodes: u64,
     pub go_token: u32,
     pub stopped: bool,
@@ -74,6 +76,7 @@ impl ThreadLocalSearch {
             root_depth: 0,
             root_stm: 0,
             best_effort: 0,
+            best_changes: 0,
             nodes: 0,
             go_token: 0,
             stopped: false,

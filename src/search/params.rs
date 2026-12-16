@@ -114,11 +114,34 @@ params! {
     CORR_PRUNE = 20, 0, 64;
     IMPR_PLY4 = 0, 0, 1;
     TM_RAMP = 50, 0, 90;
+    TM_MOVES0 = 32, 10, 60;
+    TM_LAT = 150, 0, 500;
     TM_TREND = 20, 0, 60;
     TM_NODE_BASE = 150, 100, 400;
     TM_NODE_MUL = 100, 50, 300;
     TM_NODE_MIN = 60, 30, 100;
     TM_NODE_MAX = 140, 100, 300;
+    TT_CUT_DEPTH = 0, 0, 1;
+    TT_CUT_NODE = 0, 0, 10;
+    RFP_WORSEN = 0, 0, 80;
+    IMPR_BETA = 0, 0, 1;
+    NMP_FAIL_RED = 0, 0, 150;
+    NMP_TT_CAP = 0, 0, 1;
+    PROBCUT_IMPR = 0, 0, 150;
+    SMALL_PROBCUT = 0, 0, 800;
+    FUT_HIST = 0, 0, 128;
+    FUT_BEST = 0, 0, 1;
+    CAP_FUT = 0, 0, 400;
+    CAP_FUT_MUL = 160, 50, 300;
+    SEE_CAP_HIST = 0, 0, 128;
+    SING_TTPV = 0, 0, 20;
+    LMR_CUT_NOTT = 0, 0, 768;
+    LMR_ALPHA_EVAL = 0, 0, 32;
+    LMR_ALL = 0, 0, 512;
+    POST_LMR_HIST = 0, 0, 2000;
+    QS_HIST = 0, 0, 400;
+    LOW_PLY_W = 0, 0, 48;
+    TM_BMC = 0, 0, 150;
 }
 
 /// Sets the parameter called `name` (any letter case); false if there is none.
