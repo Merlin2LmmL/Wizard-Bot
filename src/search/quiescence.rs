@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
 use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
-use super::params::{QS_BLEND, QS_CAPFUT, QS_FUT, QS_LMP};
+use super::params::{QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -84,7 +84,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     let n = moves.len();
     let tt_move = tt.map_or(0, |e| e.best_move);
     let threats = if in_check { quiet_threats(pos) } else { 0 };
-    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES], threats);
+    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES], threats, ply);
 
     let futility_base = best + QS_FUT.get();
     let move_limit = QS_LMP.get();
@@ -92,6 +92,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     let check_ctx = if !in_check && (move_limit != 0 || capture_futility) { Some(compute_checking_squares(pos, pos.side_to_move)) } else { None };
     let recapture_sq = if ply >= 1 { state.local.stack[ply - 1].piece_to.map(|pt| pt % 64) } else { None };
     let mut best_move = 0u16;
+    let mut refutation = Move::NULL;
     let mut searched = 0;
     while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
@@ -140,10 +141,16 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
                 alpha = score;
                 best_move = m.0 as u16;
                 if score >= beta {
+                    refutation = m;
                     break;
                 }
             }
         }
+    }
+
+    // a capture that refutes even in quiescence is worth trying early
+    if QS_HIST.get() != 0 && !refutation.is_null() && refutation.flag().is_capture() {
+        state.local.history.update_capture(pos, refutation, QS_HIST.get());
     }
 
     let bound = if best >= beta {

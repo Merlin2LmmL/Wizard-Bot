@@ -1,5 +1,5 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
-use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
+use super::ordering::{piece_to, quiet_threats, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
@@ -61,13 +61,25 @@ pub(crate) fn negamax(
     let tt = if singular_search { None } else { state.shared.probe(pos.zobrist_key) };
     let tt_move = tt.map_or(0, |e| e.best_move);
     let tt_score = tt.map_or(0, |e| score_from_tt(e.score, ply as i32));
+    let tt_capture = tt_move != 0 && Move(tt_move as u32).flag().is_capture();
     if let Some(e) = tt {
         let usable = match e.bound {
             Bound::Exact => true,
             Bound::Lower => tt_score >= beta,
             Bound::Upper => tt_score <= alpha,
         };
-        if !is_pv && e.depth >= depth && usable && pos.halfmove_clock < 90 {
+        // a lower bound has to come from one ply deeper than an upper bound
+        let deep_enough = if TT_CUT_DEPTH.get() != 0 { e.depth > depth - (tt_score < beta) as i32 } else { e.depth >= depth };
+        // near the leaves only trust the bound the node type expects
+        let node_fits = match TT_CUT_NODE.get() {
+            0 => true,
+            d => depth > d || match e.bound {
+                Bound::Lower => cut_node,
+                Bound::Upper => !cut_node,
+                Bound::Exact => true,
+            },
+        };
+        if !is_pv && deep_enough && node_fits && usable && pos.halfmove_clock < 90 {
             // a quiet move that was good enough to cut here earns history
             if TT_HIST.get() != 0 && tt_move != 0 && tt_score >= beta {
                 let mv = Move(tt_move as u32);
@@ -118,6 +130,8 @@ pub(crate) fn negamax(
         None
     };
     let improving = earlier_eval.map_or(false, |e| eval > e);
+    // the opponent's last move left them worse off by their own eval
+    let opp_worsening = !in_check && ply >= 1 && state.local.stack[ply - 1].static_eval != NO_EVAL && eval + state.local.stack[ply - 1].static_eval > 0;
     state.local.stack[ply + 1].killers = [Move::NULL; 2];
     state.local.stack[ply + 2].cutoffs = 0;
     state.local.stack[ply].reduction = 0;
@@ -160,7 +174,7 @@ pub(crate) fn negamax(
         if depth <= 8
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
-            && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 >= beta
+            && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 + RFP_WORSEN.get() * opp_worsening as i32 >= beta
         {
             return (estimate + beta) / 2;
         }
@@ -173,8 +187,16 @@ pub(crate) fn negamax(
             }
         }
 
+        // A TT capture that wins a piece will most likely cut by itself, so a
+        // null move search here would only cost nodes.
+        let tt_wins_piece = NMP_TT_CAP.get() != 0
+            && tt_capture
+            && tt.map_or(false, |e| e.bound == Bound::Lower)
+            && pos.piece_at(Move(tt_move as u32).to_sq()).map_or(false, |(_, p)| piece_value(p) >= piece_value(PieceType::Knight));
+
         // Null move pruning
         if depth >= 3
+            && !tt_wins_piece
             && (cut_node || NMP_CUT.get() == 0)
             && estimate >= beta
             && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
@@ -216,13 +238,20 @@ pub(crate) fn negamax(
                 if verified >= beta {
                     return score;
                 }
+            } else if NMP_FAIL_RED.get() != 0 && score >= beta - NMP_FAIL_RED.get() && depth >= 2 {
+                // It only just failed low, so a real move will probably hold
+                // beta: search the rest of the node a ply shallower.
+                depth -= 1;
             }
         }
     }
 
+    // standing at or above beta counts as improving for what follows
+    let improving = improving || (IMPR_BETA.get() != 0 && !in_check && eval >= beta);
+
     // ProbCut: if a good capture beats beta by a margin even at reduced
     // depth, the full search would almost certainly fail high too.
-    let probcut_beta = beta + PROBCUT_MARGIN.get();
+    let probcut_beta = beta + PROBCUT_MARGIN.get() - PROBCUT_IMPR.get() * improving as i32;
     if PROBCUT_ON.get() != 0
         && !is_pv
         && !in_check
@@ -236,7 +265,7 @@ pub(crate) fn negamax(
         let mut order = [Move::NULL; 64];
         let mut order_len = 0;
         if PROBCUT_SORT.get() != 0 {
-            let mut picker = MovePicker::new(noisy.as_mut_slice(), 0, [Move::NULL; 2], [None; PREV_PLIES], threats);
+            let mut picker = MovePicker::new(noisy.as_mut_slice(), 0, [Move::NULL; 2], [None; PREV_PLIES], threats, ply);
             while let Some(m) = picker.next(pos, &state.local.history) {
                 if order_len < order.len() {
                     order[order_len] = m;
@@ -278,6 +307,18 @@ pub(crate) fn negamax(
         depth -= 1;
     }
 
+    // A TT lower bound from nearly full depth that clears beta by a wide
+    // margin is trusted without searching the moves.
+    let small_probcut = SMALL_PROBCUT.get();
+    if small_probcut != 0
+        && !is_pv
+        && beta.abs() < MATE_BOUND
+        && tt_score.abs() < MATE_BOUND
+        && tt.map_or(false, |e| e.bound == Bound::Lower && e.depth >= depth - 4 && tt_score >= beta + small_probcut)
+    {
+        return beta + small_probcut;
+    }
+
     let mut list = MoveList::new();
     generate_legal_moves(pos, &mut list);
     if list.count == 0 {
@@ -290,7 +331,7 @@ pub(crate) fn negamax(
         if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
     ];
     let killers = state.local.stack[ply].killers;
-    let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev, threats);
+    let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev, threats, ply);
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
     let orig_alpha = alpha;
@@ -302,7 +343,6 @@ pub(crate) fn negamax(
     let mut captures = [Move::NULL; 32];
     let mut n_captures = 0;
     let mut skip_quiets = false;
-    let tt_capture = tt_move != 0 && Move(tt_move as u32).flag().is_capture();
 
     while let Some(m) = picker.next(pos, &state.local.history) {
         if m == excluded {
@@ -330,8 +370,15 @@ pub(crate) fn negamax(
                 }
                 // Futility pruning
                 // an eval the correction history had to move a lot is less trustworthy
-                let futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
+                let mut futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
+                if FUT_HIST.get() != 0 && !in_check {
+                    futility += history / FUT_HIST.get();
+                }
                 if !in_check && lmr_depth <= 8 && futility <= alpha {
+                    // what the pruned moves could have reached at best
+                    if FUT_BEST.get() != 0 && futility > best {
+                        best = futility;
+                    }
                     skip_quiets = true;
                     continue;
                 }
@@ -343,7 +390,19 @@ pub(crate) fn negamax(
                     continue;
                 }
             } else {
-                if depth <= 8 && !see_ge(pos, m, -SEE_CAPTURE.get() * depth) {
+                // Futility pruning for captures: even winning the victim for
+                // free doesn't reach alpha
+                if CAP_FUT.get() != 0 && is_capture && !checks && !in_check && lmr_depth < 8 {
+                    let victim = if m.flag() == MoveFlag::EpCapture { PieceType::Pawn } else { m.captured() };
+                    if eval + CAP_FUT.get() + CAP_FUT_MUL.get() * lmr_depth + piece_value(victim) + history / 8 <= alpha {
+                        continue;
+                    }
+                }
+                let mut see_margin = SEE_CAPTURE.get() * depth;
+                if SEE_CAP_HIST.get() != 0 && is_capture {
+                    see_margin = (see_margin + history / SEE_CAP_HIST.get()).max(0);
+                }
+                if depth <= 8 && !see_ge(pos, m, -see_margin) {
                     continue;
                 }
                 // Losing captures that can't lift the eval to alpha
@@ -369,7 +428,11 @@ pub(crate) fn negamax(
                 && tt.map_or(false, |e| e.depth >= depth - 3 && e.bound != Bound::Upper)
                 && tt_score.abs() < MATE_BOUND
             {
-                let singular_beta = tt_score - SING_MARGIN.get() * depth / 10;
+                let mut singular_beta = tt_score - SING_MARGIN.get() * depth / 10;
+                // a former PV node searched with a null window gets a wider margin
+                if tt_pv && !is_pv {
+                    singular_beta -= SING_TTPV.get() * depth / 10;
+                }
                 let score = negamax(pos, state, (depth - 1) / 2, singular_beta - 1, singular_beta, ply, cut_node, m);
                 if state.local.stopped {
                     return 0;
@@ -416,7 +479,8 @@ pub(crate) fn negamax(
         let new_depth = depth - 1 + extension;
         let nodes_before = state.local.nodes;
 
-        state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+        let moved = piece_to(pos, m);
+        state.local.stack[ply].piece_to = Some(moved);
         state.local.stack[ply].last_move = if is_quiet { m } else { Move::NULL };
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
@@ -475,6 +539,17 @@ pub(crate) fn negamax(
                     if tt_pv {
                         f -= TTPV_LMR.get();
                     }
+                    // a cut node without a TT move is probably not worth much
+                    if cut_node && tt_move == 0 {
+                        f += LMR_CUT_NOTT.get();
+                    }
+                    if is_quiet && !in_check {
+                        f += LMR_ALPHA_EVAL.get() * (alpha - eval).clamp(-64, 96) / 16;
+                    }
+                    // expected all-nodes are reduced proportionally more
+                    if !is_pv && !cut_node {
+                        f += r * 256 * LMR_ALL.get() / (256 * depth + 286);
+                    }
                     r = ((r * 256 + f + 128) >> 8).max(0);
                 }
                 r = r.clamp(0, (new_depth - 1).max(0));
@@ -494,6 +569,9 @@ pub(crate) fn negamax(
                     }
                 }
                 score = -negamax(pos, state, re_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
+                if is_quiet && POST_LMR_HIST.get() != 0 {
+                    state.local.history.update_continuation(prev, moved, POST_LMR_HIST.get());
+                }
             }
             full_window = is_pv && score > alpha && (root || score < beta);
         }
@@ -523,6 +601,9 @@ pub(crate) fn negamax(
                     depth -= ALPHA_RED.get();
                 }
                 if root {
+                    if move_count > 1 {
+                        state.local.best_changes += 1;
+                    }
                     state.local.root_best = m;
                     state.local.root_score = score;
                 }
@@ -561,6 +642,12 @@ pub(crate) fn negamax(
             state.local.history.update_quiet(pos, best_move, prev, threats, bonus);
             for &q in &quiets[..n_quiets] {
                 state.local.history.update_quiet(pos, q, prev, threats, -bonus);
+            }
+            if LOW_PLY_W.get() != 0 && ply < LOW_PLIES {
+                state.local.history.update_low_ply(ply, best_move, bonus);
+                for &q in &quiets[..n_quiets] {
+                    state.local.history.update_low_ply(ply, q, -bonus);
+                }
             }
         } else if best_move.flag().is_capture() {
             state.local.history.update_capture(pos, best_move, bonus);
