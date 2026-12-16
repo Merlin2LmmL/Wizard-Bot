@@ -33,106 +33,70 @@ pub fn should_probe_book(pos: &Position) -> bool {
     pos.ply() < 16
 }
 
-/// Weighted-random pick with an 8% floor, matched against actual legal
-/// moves. Returns the chosen UCI move string, or None if no book entry /
-/// no match against legal moves.
-/// Multi-candidate preference via shallow static eval (fixed depth 4).
-/// For single-candidate or when only one survives the floor, fall back
-/// to the existing position-derived seed / weighted-random path.
-fn pick_by_shallow_eval(pos: &Position, candidates: &[(&str, u32)]) -> Option<String> {
-    let mut best_uci: Option<&str> = None;
-    let mut best_score: i32 = i32::MIN;
-    let mut best_weight: u32 = 0;
-
-    for &(uci_str, w) in candidates {
-        // Find matching legal move for this UCI.
-        let mut list = crate::position::MoveList::new();
-        crate::movegen::generate_legal_moves(pos, &mut list);
-        let mut move_for_uci: Option<crate::position::Move> = None;
-        for &m in list.as_slice() {
-            if m.to_uci() == uci_str {
-                move_for_uci = Some(m);
+/// Score of `pos` for the side to move from a short search.
+fn quick_score(pos: &Position) -> i32 {
+    let mut temp_pos = pos.clone();
+    let mut temp_state = crate::search::SearchState::new();
+    let limits = crate::search::SearchLimits {
+        max_depth: 9,
+        deadline_ms: crate::search::now_ms() + 90.0,
+    };
+    let mut score = 0;
+    crate::search::iterative_deepening(&mut temp_pos, &mut temp_state, limits, 0, |line: &str| {
+        let mut words = line.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "score" {
+                let kind = words.next();
+                let value = words.next().and_then(|v| v.parse::<i32>().ok());
+                match (kind, value) {
+                    (Some("cp"), Some(v)) => score = v,
+                    (Some("mate"), Some(v)) => score = if v > 0 { 30000 - v } else { -30000 - v },
+                    _ => {}
+                }
                 break;
             }
         }
-        let m = move_for_uci?;
+    });
+    score
+}
 
-        // Full shallow search (fixed depth 4 total = book ply + depth-3 deeper),
-        // but root-level restricted to this single candidate (already applied).
-        // Then search continues with all legal moves (opponent + deeper plies).
-        let mut temp_pos = pos.clone();
-        temp_pos.make_move(m);
-        let mut temp_state = crate::search::SearchState::new();
-        let limits = crate::search::SearchLimits {
-            max_depth: 7, // cap book-move selection search to 8 plies total (1 book + 7 deeper)
-            deadline_ms: 150.0, // 150ms time-ceiling backup: whichever hits first (depth or time) stops
+/// Book moves are named lines of every quality, gambits and dubious sidelines
+/// included. Keep only the ones a short search rates close to the best reply.
+fn vet_candidates<'a>(pos: &Position, candidates: &[(&'a str, u32)]) -> Vec<(&'a str, u32)> {
+    const MAX_LOSS_CP: i32 = 35;
+    let mut list = crate::position::MoveList::new();
+    crate::movegen::generate_legal_moves(pos, &mut list);
+
+    // Try the most played replies only, to keep the time spent per move small.
+    let mut by_weight: Vec<&(&str, u32)> = candidates.iter().collect();
+    by_weight.sort_by(|x, y| y.1.cmp(&x.1));
+    let mut scored: Vec<((&str, u32), i32)> = Vec::new();
+    for &&(uci, w) in by_weight.iter().take(4) {
+        let Some(&m) = list.as_slice().iter().find(|m| m.to_uci() == uci) else {
+            continue;
         };
-        let mut captured_score: i32 = 0;
-        let _captured_best: crate::position::Move = crate::search::iterative_deepening(
-            &mut temp_pos,
-            &mut temp_state,
-            limits,
-            0,
-            |line: &str| {
-                // Capture final depth-4 info score from emitted line.
-                if line.contains("score cp ") {
-                    if let Some(pos) = line.find("score cp ") {
-                        if let Ok(s) = line[pos + 10..].split_whitespace().next().unwrap_or("0").parse::<i32>() {
-                            captured_score = s;
-                        }
-                    }
-                } else if line.contains("score mate ") {
-                    if let Some(pos) = line.find("score mate ") {
-                        if let Ok(s) = line[pos + 11..].split_whitespace().next().unwrap_or("0").parse::<i32>() {
-                            captured_score = s;
-                        }
-                    }
-                }
-            },
-        );
-        let score = captured_score;
-        if best_uci.is_none() || score > best_score || (score == best_score && w > best_weight) {
-            // Tie-break: if scores within 20 cp, prefer higher weight (ECO frequency).
-            // Only apply weight preference when score is close.
-            let within_margin = best_uci.is_some() && (best_score - score).abs() <= 20;
-            if !best_uci.is_some()
-                || score > best_score
-                || (within_margin && w > best_weight)
-            {
-                best_uci = Some(uci_str);
-                best_score = score;
-                best_weight = w;
-            }
-        }
+        let mut next = pos.clone();
+        next.make_move(m);
+        scored.push(((uci, w), -quick_score(&next)));
     }
-    best_uci.map(|s| s.to_string())
+    let Some(best) = scored.iter().map(|s| s.1).max() else {
+        return Vec::new();
+    };
+    // Also compare against what the engine would play without the book, so a
+    // book that only offers bad moves is skipped altogether.
+    let free = quick_score(pos);
+    let floor = best.max(free) - MAX_LOSS_CP;
+    scored.into_iter().filter(|s| s.1 >= floor).map(|s| s.0).collect()
 }
 
 pub fn probe_book(pos: &Position, rng: &mut BookRng) -> Option<String> {
     let key = pos.book_key();
-    let candidates = OPENING_BOOK.get(key.as_str())?;
-    if candidates.is_empty() {
+    let all = OPENING_BOOK.get(key.as_str())?;
+    if all.is_empty() {
         return None;
     }
-
-    // Multi-candidate preference via shallow static eval (fixed depth 4 concept,
-    // approximated by static eval for speed while comparing candidates).
-    // Single-candidate falls back to existing position-derived seed / weight path.
-    if candidates.len() > 1 {
-        let result = pick_by_shallow_eval(pos, candidates);
-        if result.is_some() {
-            // Validate against legal moves before returning.
-            let mut list = crate::position::MoveList::new();
-            crate::movegen::generate_legal_moves(pos, &mut list);
-            let chosen_str = result.unwrap();
-            for &m in list.as_slice() {
-                if m.to_uci() == chosen_str {
-                    return Some(chosen_str);
-                }
-            }
-            // If chosen shallow-eval move isn't legal, fall through to weight-based.
-        }
-    }
+    let vetted = vet_candidates(pos, all);
+    let candidates = &vetted[..];
 
     // Single-candidate (or multi-candidate shallow-eval fallback):
     // existing weight-based RNG with 8% floor + fix B position-derived seed.
