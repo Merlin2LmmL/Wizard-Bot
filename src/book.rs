@@ -138,6 +138,15 @@ pub fn probe_book(pos: &Position, rng: &mut BookRng) -> Option<String> {
 #[allow(dead_code)]
 fn _color_unused(_c: Color) {}
 
+/// Every book reply with the number of named lines that play it.
+pub fn book_moves(pos: &Position) -> &'static [(&'static str, u32)] {
+    if !should_probe_book(pos) {
+        return &[];
+    }
+    let key = pos.book_key();
+    OPENING_BOOK.get(key.as_str()).copied().unwrap_or(&[])
+}
+
 /// Public helper for recursive book filter in search: returns the list of
 /// candidate UCI strings for the current position, or empty if out of range / no entry.
 pub fn get_book_candidates(pos: &Position) -> Vec<&'static str> {
