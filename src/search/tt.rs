@@ -42,12 +42,12 @@ fn pack(depth: i32, score: i32, eval: i32, bound: Bound, best_move: u16, pv: boo
         Bound::Lower => 1,
         Bound::Upper => 2,
     };
-    // depth is stored +1 so an all-zero word means "empty"
+    // depth is stored +1; an entry holding nothing but the eval has depth -1
     ((best_move as u64) << 48)
         | ((score as i16 as u16 as u64) << 32)
         | ((eval as i16 as u16 as u64) << 16)
         | ((pv as u64) << 15)
-        | (((depth + 1).clamp(1, 127) as u64) << 8)
+        | (((depth + 1).clamp(0, 127) as u64) << 8)
         | (b << 6)
         | (gen as u64 & 0x3F)
 }

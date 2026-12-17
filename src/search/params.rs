@@ -33,6 +33,11 @@ params! {
     S_PROBCUT_DEPTH = 5, 3, 6;
     S_EVASIONS = 0, 0, 1;
     S_QSCHECKS = 0, 0, 1;
+    S_CUT_R = 0, 0, 1024;
+    S_RFP_DEPTH = 8, 4, 20;
+    S_LMR_MIN = 3, 2, 4;
+    S_SAVE_EVAL = 0, 0, 1;
+    S_CYCLE = 0, 0, 1;
     CHECK_EXT = 0, 0, 1;
     FH_BLEND = 0, 0, 1;
     ALPHA_RED = 1, 0, 2;

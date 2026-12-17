@@ -39,7 +39,7 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
             Bound::Lower => score >= beta,
             Bound::Upper => score <= alpha,
         };
-        if !is_pv && usable {
+        if !is_pv && usable && e.depth >= 0 {
             return score;
         }
     }

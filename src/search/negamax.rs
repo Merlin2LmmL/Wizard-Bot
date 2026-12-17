@@ -1,4 +1,4 @@
-use super::helpers::{draw_score, score_from_tt, score_to_tt};
+use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
 use super::ordering::{piece_to, quiet_threats, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
@@ -48,6 +48,12 @@ pub(crate) fn negamax(
         }
         if ply >= MAX_PLY - 2 {
             return static_eval(pos);
+        }
+        if S_CYCLE.get() != 0 && alpha < 0 && upcoming_repetition(pos, state) {
+            alpha = 0;
+            if alpha >= beta {
+                return alpha;
+            }
         }
         // Mate distance pruning
         alpha = alpha.max(-MATE_SCORE + ply as i32);
@@ -106,6 +112,10 @@ pub(crate) fn negamax(
     } else {
         tt.or(singular_info).map_or_else(|| static_eval(pos), |e| e.eval)
     };
+    if S_SAVE_EVAL.get() != 0 && !in_check && tt.is_none() && !singular_search {
+        // depth -1: only the eval is worth anything, the bound never cuts
+        state.shared.store(pos.zobrist_key, -1, -MATE_SCORE, raw_eval, Bound::Upper, 0, is_pv);
+    }
     let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
     // `correction` is what the correction history added to the raw eval
     let (eval, correction) = if in_check {
@@ -171,7 +181,7 @@ pub(crate) fn negamax(
         }
 
         // Reverse futility pruning
-        if depth <= 8
+        if depth <= S_RFP_DEPTH.get()
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
             && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 + RFP_WORSEN.get() * opp_worsening as i32 >= beta
@@ -508,7 +518,7 @@ pub(crate) fn negamax(
         if !full_window {
             // Late move reductions
             let mut r = 0;
-            if depth >= 3 && move_count > 1 + root as i32 {
+            if depth >= S_LMR_MIN.get() && move_count > 1 + root as i32 {
                 r = lmr(depth, move_count);
                 if is_quiet {
                     r -= history / LMR_HIST_DIV.get();
@@ -532,7 +542,7 @@ pub(crate) fn negamax(
                 if X_LMR.get() != 0 {
                     // finer terms in 1/256 plies, added to the base reduction
                     let mut f = 0;
-                    if let Some(e) = tt {
+                    if let Some(e) = tt.filter(|e| e.depth >= 0) {
                         if tt_score <= alpha {
                             f += LMR_TT_LE_ALPHA.get();
                         }
@@ -566,6 +576,9 @@ pub(crate) fn negamax(
                     // expected all-nodes are reduced proportionally more
                     if !is_pv && !cut_node {
                         f += r * 256 * LMR_ALL.get() / (256 * depth + 286);
+                    }
+                    if cut_node {
+                        f += S_CUT_R.get();
                     }
                     r = ((r * 256 + f + 128) >> 8).max(0);
                 }

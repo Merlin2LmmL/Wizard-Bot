@@ -3,6 +3,7 @@ use super::MAX_MATE_PLY;
 use crate::bitboard::*;
 use crate::eval::MATE_SCORE;
 use crate::position::*;
+use crate::zobrist;
 
 pub(crate) fn score_to_tt(score: i32, ply: i32) -> i32 {
     if score >= MATE_SCORE - MAX_MATE_PLY {
@@ -71,6 +72,79 @@ pub fn is_insufficient_material(pos: &Position) -> bool {
     }
     if all_bishops && bishop_count > 0 && (color_sum == 0 || color_sum == bishop_count) {
         return true;
+    }
+    false
+}
+
+/// Every move of a piece other than a pawn, keyed by how it changes the
+/// hash, in a cuckoo table so a lookup takes two probes at most.
+struct Cycles {
+    keys: [u64; 8192],
+    squares: [(u8, u8); 8192],
+}
+
+fn slots(key: u64) -> [usize; 2] {
+    [(key >> 32) as usize & 8191, (key >> 48) as usize & 8191]
+}
+
+fn cycles() -> &'static Cycles {
+    static TABLE: std::sync::OnceLock<Box<Cycles>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new(Cycles { keys: [0; 8192], squares: [(0, 0); 8192] });
+        let pieces = [PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::King];
+        for color in [Color::White, Color::Black] {
+            for piece in pieces {
+                for a in 0..64u8 {
+                    let reach = match piece {
+                        PieceType::Knight => knight_attacks(a),
+                        PieceType::Bishop => bishop_attacks(a, 0),
+                        PieceType::Rook => rook_attacks(a, 0),
+                        PieceType::Queen => bishop_attacks(a, 0) | rook_attacks(a, 0),
+                        _ => king_attacks(a),
+                    };
+                    for b in a + 1..64 {
+                        if reach & bit(b) == 0 {
+                            continue;
+                        }
+                        let mut key = zobrist::piece_key(color, piece, a) ^ zobrist::piece_key(color, piece, b) ^ zobrist::side_key();
+                        let mut squares = (a, b);
+                        let mut slot = slots(key)[0];
+                        loop {
+                            std::mem::swap(&mut t.keys[slot], &mut key);
+                            std::mem::swap(&mut t.squares[slot], &mut squares);
+                            if key == 0 {
+                                break;
+                            }
+                            let [first, second] = slots(key);
+                            slot = if slot == first { second } else { first };
+                        }
+                    }
+                }
+            }
+        }
+        t
+    })
+}
+
+/// Can the side to move go back to a position of this search line with one
+/// move? Then it has at least a draw.
+pub(crate) fn upcoming_repetition(pos: &Position, state: &SearchState) -> bool {
+    let stack = &state.local.rep_stack;
+    let len = stack.len();
+    let start = len.saturating_sub(pos.halfmove_clock as usize).max(state.local.rep_root);
+    let table = cycles();
+    let mut back = 3;
+    while back <= len && len - back >= start {
+        let diff = pos.zobrist_key ^ stack[len - back];
+        for slot in slots(diff) {
+            if table.keys[slot] == diff {
+                let (a, b) = table.squares[slot];
+                if ray_between(a, b) & pos.occ_all == 0 {
+                    return true;
+                }
+            }
+        }
+        back += 2;
     }
     false
 }
