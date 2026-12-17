@@ -353,8 +353,8 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         }
         soft_deadline_ms = now + soft.min(hard);
         now + hard
-    } else if max_depth < 32 {
-        // Pure fixed-depth search: no clock.
+    } else if max_depth < 32 || node_limit > 0 {
+        // Pure fixed-depth or fixed-node search: no clock.
         now + HARD_CAP_MS
     } else {
         now + 8000.0_f64.min(HARD_CAP_MS)
