@@ -476,6 +476,8 @@ class Bot:
         self.state = State()
         self.api = Lichess(token, config, self.state)
         self.games = {}
+        self.waiting = {}  # challenges from humans we take once the board is free
+        self.accepted = 0  # when we last accepted a challenge
         self.lock = threading.RLock()
         self.results_lock = threading.Lock()
         self.pending = None  # the one outgoing challenge awaiting an answer
@@ -543,6 +545,9 @@ class Bot:
         elif kind in ("challengeDeclined", "challengeCanceled"):
             challenge = event["challenge"]
             with self.lock:
+                if self.waiting.pop(challenge.get("id"), None):
+                    name = (challenge.get("challenger") or {}).get("name", "?")
+                    log.info("%s stopped waiting", name)
                 if not self.pending or challenge.get("id") != self.pending["id"]:
                     return
                 pending, self.pending = self.pending, None
@@ -586,9 +591,6 @@ class Bot:
         control = challenge.get("timeControl") or {}
         if self.stopping.is_set() or self.paused.is_set() or not rules["enabled"] or self.games_left() <= 0:
             return "later"
-        with self.lock:
-            if len(self.games) + bool(self.pending) >= self.config["max_games"]:
-                return "later"
         if challenge.get("variant", {}).get("key") != "standard":
             return "standard"
         if not rules["bots" if is_bot else "humans"]:
@@ -612,19 +614,52 @@ class Bot:
             return "generic"
         if is_bot and self.state.count_recent("bot_games", 24 * HOUR) >= self.config["limits"]["bot_games_per_day"]:
             return "later"
+        with self.lock:
+            if len(self.games) + bool(self.pending) >= self.config["max_games"]:
+                return "busy"
         return None
 
     def answer(self, challenge):
         name = (challenge.get("challenger") or {}).get("name", "?")
         reason = self.decline_reason(challenge)
+        human = (challenge.get("challenger") or {}).get("title") != "BOT"
         if reason is None:
-            log.info("Accepting challenge from %s", name)
-            self.api.request("POST", f"/api/challenge/{challenge['id']}/accept")
+            self.accept(challenge)
+        elif reason == "busy" and human:
+            log.info("%s has to wait for a free board", name)
+            with self.lock:
+                self.waiting[challenge["id"]] = challenge
         else:
+            if reason == "busy":
+                reason = "later"
             log.info("Declining challenge from %s (%s)", name, reason)
             # not worth a request while we're backing off; it expires by itself
             if not self.api.paused_for():
                 self.api.request("POST", f"/api/challenge/{challenge['id']}/decline", data={"reason": reason})
+
+    def accept(self, challenge):
+        log.info("Accepting challenge from %s", (challenge.get("challenger") or {}).get("name", "?"))
+        response = self.api.request("POST", f"/api/challenge/{challenge['id']}/accept")
+        if response is None or not response.ok:
+            return
+        # don't challenge a bot before the game has had time to start
+        self.accepted = time.time()
+        self.next_challenge = max(self.next_challenge, self.accepted + 15)
+
+    def serve_waiting(self):
+        """Humans go first. True while one of them is still waiting."""
+        with self.lock:
+            if not self.waiting:
+                return False
+            if len(self.games) >= self.config["max_games"] or time.time() - self.accepted < 15:
+                return True
+            if self.pending:
+                # nobody has answered our own challenge yet, so withdraw it
+                self.api.request("POST", f"/api/challenge/{self.pending['id']}/cancel")
+                self.pending = None
+            challenge = self.waiting.pop(next(iter(self.waiting)))
+        self.accept(challenge)
+        return True
 
     # --- outgoing challenges ---------------------------------------------
 
@@ -719,6 +754,8 @@ class Bot:
 
     def matchmake(self):
         rules, limits = self.config["matchmaking"], self.config["limits"]
+        if self.serve_waiting():
+            return
         with self.lock:
             if self.pending:
                 if time.time() - self.pending["sent"] < CHALLENGE_TIMEOUT:
