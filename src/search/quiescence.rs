@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt};
 use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
-use super::params::{QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::params::{S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -10,7 +10,13 @@ use crate::position::*;
 
 /// Resolves captures (and check evasions) so the static eval is only taken in
 /// quiet positions.
-pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, alpha: i32, beta: i32, ply: usize) -> i32 {
+    search(pos, state, alpha, beta, ply, S_QSCHECKS.get() != 0)
+}
+
+/// `quiet_checks` also tries checking moves that capture nothing, which only
+/// the first ply does.
+fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32, ply: usize, quiet_checks: bool) -> i32 {
     state.local.nodes += 1;
     state.local.pv_len[ply.min(MAX_PLY - 1)] = 0;
     if state.time_up() {
@@ -94,6 +100,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
     let mut best_move = 0u16;
     let mut refutation = Move::NULL;
     let mut searched = 0;
+    let mut quiet_evasions = 0;
     while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
             if !see_ge(pos, m, 0) {
@@ -119,8 +126,12 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
                 best = best.max(futility_base);
                 continue;
             }
-        } else if searched > 0 && best > -MATE_SCORE + 1000 && !m.flag().is_capture() && !see_ge(pos, m, 0) {
-            continue;
+        } else if searched > 0 && best > -MATE_SCORE + 1000 && !m.flag().is_capture() {
+            // one or two quiet ways out of check tell enough
+            if !see_ge(pos, m, 0) || S_EVASIONS.get() != 0 && quiet_evasions > 1 {
+                continue;
+            }
+            quiet_evasions += 1;
         }
         searched += 1;
 
@@ -128,7 +139,7 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
         state.shared.tt.prefetch(pos.zobrist_key);
-        let score = -quiescence(pos, state, -beta, -alpha, ply + 1);
+        let score = -search(pos, state, -beta, -alpha, ply + 1, false);
         pos.unmake_move(m);
         state.pop_rep();
         if state.local.stopped {
@@ -143,6 +154,36 @@ pub(crate) fn quiescence(pos: &mut Position, state: &mut SearchState, mut alpha:
                 if score >= beta {
                     refutation = m;
                     break;
+                }
+            }
+        }
+    }
+
+    if quiet_checks && !in_check && refutation.is_null() {
+        let ctx = compute_checking_squares(pos, pos.side_to_move);
+        let mut all = MoveList::new();
+        generate_legal_moves(pos, &mut all);
+        for &m in all.as_slice() {
+            if m.flag().is_capture() || m.flag().is_promotion() || !gives_check(pos, m, &ctx) || !see_ge(pos, m, 0) {
+                continue;
+            }
+            state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+            state.push_rep(pos.zobrist_key);
+            pos.make_move(m);
+            let score = -search(pos, state, -beta, -alpha, ply + 1, false);
+            pos.unmake_move(m);
+            state.pop_rep();
+            if state.local.stopped {
+                return 0;
+            }
+            if score > best {
+                best = score;
+                if score > alpha {
+                    alpha = score;
+                    best_move = m.0 as u16;
+                    if score >= beta {
+                        break;
+                    }
                 }
             }
         }

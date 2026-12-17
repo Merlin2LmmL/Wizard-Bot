@@ -23,6 +23,16 @@ macro_rules! params {
 
 params! {
     CUT_FIX = 1, 0, 1;
+    S_IIR = 0, 0, 1;
+    S_CHECK_DEPTH = 0, 0, 20;
+    S_NEG2 = 0, 0, 1;
+    S_STATS = 0, 0, 1;
+    S_PRIOR_ALL = 0, 0, 1;
+    S_LMR = 0, 0, 1;
+    S_CAPSEE = 0, 0, 1;
+    S_PROBCUT_DEPTH = 5, 3, 6;
+    S_EVASIONS = 0, 0, 1;
+    S_QSCHECKS = 0, 0, 1;
     CHECK_EXT = 0, 0, 1;
     FH_BLEND = 0, 0, 1;
     ALPHA_RED = 1, 0, 2;
@@ -46,7 +56,7 @@ params! {
     HIST_PRUNE = 3647, 1000, 8000;
     SEE_QUIET = 33, 10, 80;
     SEE_CAPTURE = 100, 40, 160;
-    SING_MARGIN = 22, 10, 40;
+    SING_MARGIN = 22, 1, 40;
     SING_DOUBLE = 25, 5, 80;
     LMR_BASE = 76, 20, 150;
     LMR_DIV = 249, 150, 400;

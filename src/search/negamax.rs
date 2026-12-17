@@ -256,7 +256,7 @@ pub(crate) fn negamax(
         && !is_pv
         && !in_check
         && !singular_search
-        && depth >= 5
+        && depth >= S_PROBCUT_DEPTH.get()
         && beta.abs() < MATE_BOUND
         && !tt.map_or(false, |e| e.depth >= depth - 3 && tt_score < probcut_beta)
     {
@@ -303,7 +303,19 @@ pub(crate) fn negamax(
     }
 
     // Internal iterative reduction
-    if depth >= 4 && tt_move == 0 && !singular_search && (is_pv || cut_node) {
+    if S_IIR.get() != 0 {
+        if tt_move == 0 && !singular_search {
+            if is_pv && !root {
+                depth -= 2;
+            }
+            if cut_node && depth >= 8 {
+                depth -= 2;
+            }
+            if depth <= 0 {
+                return quiescence(pos, state, alpha, beta, ply);
+            }
+        }
+    } else if depth >= 4 && tt_move == 0 && !singular_search && (is_pv || cut_node) {
         depth -= 1;
     }
 
@@ -402,7 +414,7 @@ pub(crate) fn negamax(
                 if SEE_CAP_HIST.get() != 0 && is_capture {
                     see_margin = (see_margin + history / SEE_CAP_HIST.get()).max(0);
                 }
-                if depth <= 8 && !see_ge(pos, m, -see_margin) {
+                if (depth <= 8 || S_CAPSEE.get() != 0) && !see_ge(pos, m, -see_margin) {
                     continue;
                 }
                 // Losing captures that can't lift the eval to alpha
@@ -450,7 +462,9 @@ pub(crate) fn negamax(
                         // Other moves beat beta too: cut without searching them all.
                         return (score * SING_MC_W.get() + beta * (10 - SING_MC_W.get())) / 10;
                     } else if tt_score >= beta {
-                        extension = -SING_NEG_TT.get();
+                        extension = -SING_NEG_TT.get() - (S_NEG2.get() != 0 && !is_pv) as i32;
+                    } else if S_NEG2.get() != 0 && (tt_score <= score || tt_score <= alpha) {
+                        extension = -1;
                     } else if cut_node {
                         extension = -SING_NEG_CUT.get();
                     }
@@ -462,6 +476,8 @@ pub(crate) fn negamax(
                 // the verification search used this ply's PV slot
                 state.local.pv_len[ply] = 0;
             } else if checks && CHECK_EXT.get() != 0 && see_ge(pos, m, 0) {
+                extension = 1;
+            } else if checks && S_CHECK_DEPTH.get() != 0 && depth > S_CHECK_DEPTH.get() {
                 extension = 1;
             } else if X_LDSE.get() != 0
                 && move_count == 0
@@ -476,6 +492,7 @@ pub(crate) fn negamax(
         }
 
         move_count += 1;
+        state.local.stack[ply].move_count = move_count;
         let new_depth = depth - 1 + extension;
         let nodes_before = state.local.nodes;
 
@@ -551,6 +568,14 @@ pub(crate) fn negamax(
                         f += r * 256 * LMR_ALL.get() / (256 * depth + 286);
                     }
                     r = ((r * 256 + f + 128) >> 8).max(0);
+                }
+                if S_LMR.get() != 0 {
+                    // the parent is far down its list, so this node was unlikely
+                    if ply >= 1 && state.local.stack[ply - 1].move_count > 8 {
+                        r -= 1;
+                    }
+                    r += cut_node as i32;
+                    r += (tt_capture && is_quiet) as i32;
                 }
                 r = r.clamp(0, (new_depth - 1).max(0));
             }
@@ -631,7 +656,14 @@ pub(crate) fn negamax(
     }
 
     if best >= beta {
-        let bonus = history_bonus(depth);
+        let stats = S_STATS.get() != 0;
+        let bonus = history_bonus(depth + (stats && best > beta + 45) as i32);
+        if stats && ply >= 1 && !singular_search {
+            let before = state.local.stack[ply - 1];
+            if !before.last_move.is_null() && (before.move_count <= 2 || before.last_move == before.killers[0]) {
+                state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, -history_bonus(depth + 1));
+            }
+        }
         if !best_move.flag().is_capture() && !best_move.flag().is_promotion() {
             let frame = &mut state.local.stack[ply];
             if frame.killers[0] != best_move {
@@ -663,7 +695,7 @@ pub(crate) fn negamax(
     }
 
     // A node that failed low says the opponent's previous quiet move was good.
-    if X_PRIOR.get() != 0 && best <= orig_alpha && ply >= 1 && !singular_search && (cut_node || is_pv) {
+    if X_PRIOR.get() != 0 && best <= orig_alpha && ply >= 1 && !singular_search && (cut_node || is_pv || S_PRIOR_ALL.get() != 0) {
         let before = state.local.stack[ply - 1];
         if !before.last_move.is_null() {
             let mut w = PRIOR_W.get();
