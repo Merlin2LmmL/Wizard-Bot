@@ -139,7 +139,10 @@ pub(crate) fn upcoming_repetition(pos: &Position, state: &SearchState) -> bool {
         for slot in slots(diff) {
             if table.keys[slot] == diff {
                 let (a, b) = table.squares[slot];
-                if ray_between(a, b) & pos.occ_all == 0 {
+                // the piece can stand on either square and has to be ours: the
+                // two keys also differ by one move when the opponent made it
+                let ours = pos.piece_at(a).or(pos.piece_at(b)).is_some_and(|(color, _)| color == pos.side_to_move);
+                if ours && ray_between(a, b) & pos.occ_all == 0 {
                     return true;
                 }
             }
@@ -166,4 +169,59 @@ pub(crate) fn draw_score(pos: &Position, state: &SearchState) -> Option<i32> {
         return Some(score);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::generate_legal_moves;
+
+    /// The same question answered by trying every move.
+    fn by_playing(pos: &mut Position, state: &SearchState) -> bool {
+        let stack = &state.local.rep_stack;
+        let len = stack.len();
+        let start = len.saturating_sub(pos.halfmove_clock as usize).max(state.local.rep_root);
+        let mut list = MoveList::new();
+        generate_legal_moves(pos, &mut list);
+        list.as_slice().iter().any(|&m| {
+            if m.piece() == PieceType::Pawn || m.flag().is_capture() {
+                return false;
+            }
+            pos.make_move(m);
+            let found = (start..len).any(|i| (len - i) % 2 == 1 && len - i >= 3 && stack[i] == pos.zobrist_key);
+            pos.unmake_move(m);
+            found
+        })
+    }
+
+    #[test]
+    fn upcoming_repetition_agrees_with_playing_the_moves() {
+        let mut state = SearchState::new();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let (mut checked, mut found) = (0, 0);
+        for game in 0..20000 {
+            let fen = ["4k3/8/8/8/8/8/8/RN2K3 w - - 0 1", "r3k3/1b6/8/8/8/8/6B1/4K2Q w - - 0 1", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"][game % 3];
+            let mut pos = Position::from_fen(fen).unwrap();
+            state.local.rep_stack.clear();
+            state.local.rep_root = 0;
+            for _ in 0..30 {
+                let got = upcoming_repetition(&pos, &state);
+                assert_eq!(got, by_playing(&mut pos, &state), "halfmove {} stack {}", pos.halfmove_clock, state.local.rep_stack.len());
+                checked += 1;
+                found += got as u32;
+                let mut list = MoveList::new();
+                generate_legal_moves(&pos, &mut list);
+                if list.count == 0 {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                state.push_rep(pos.zobrist_key);
+                pos.make_move(list.as_slice()[seed as usize % list.count as usize]);
+            }
+        }
+        println!("{found} of {checked} positions could repeat");
+        assert!(found > 100);
+    }
 }
