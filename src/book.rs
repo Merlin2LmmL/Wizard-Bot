@@ -15,8 +15,12 @@ impl BookRng {
         for b in key_str.bytes() {
             seed = seed.wrapping_mul(31).wrapping_add(b as u64);
         }
+        // mix in the clock, or every new process plays the same line
+        seed ^= (crate::search::now_ms() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         seed |= 1;
-        BookRng(seed)
+        let mut rng = BookRng(seed);
+        rng.next_u64();
+        rng
     }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
@@ -38,7 +42,7 @@ fn quick_score(pos: &Position) -> i32 {
     let mut temp_pos = pos.clone();
     let mut temp_state = crate::search::SearchState::new();
     let limits = crate::search::SearchLimits {
-        max_depth: 9,
+        max_depth: 11,
         deadline_ms: crate::search::now_ms() + 90.0,
     };
     let mut score = 0;
@@ -64,7 +68,7 @@ fn quick_score(pos: &Position) -> i32 {
 /// Book moves are named lines of every quality, gambits and dubious sidelines
 /// included. Keep only the ones a short search rates close to the best reply.
 fn vet_candidates<'a>(pos: &Position, candidates: &[(&'a str, u32)]) -> Vec<(&'a str, u32)> {
-    const MAX_LOSS_CP: i32 = 35;
+    const MAX_LOSS_CP: i32 = 25;
     let mut list = crate::position::MoveList::new();
     crate::movegen::generate_legal_moves(pos, &mut list);
 
