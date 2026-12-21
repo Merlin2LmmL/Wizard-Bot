@@ -315,6 +315,15 @@ fn enemy_threats(pos: &Position) -> [Bitboard; 3] {
     [pawns, minors, rooks]
 }
 
+/// Is one of our pieces attacked by something cheaper?
+pub(crate) fn piece_under_threat(pos: &Position) -> bool {
+    let [pawns, minors, rooks] = enemy_threats(pos);
+    let p = &pos.pieces[pos.side_to_move.idx()];
+    (p[PieceType::Knight as usize] | p[PieceType::Bishop as usize]) & pawns != 0
+        || p[PieceType::Rook as usize] & minors != 0
+        || p[PieceType::Queen as usize] & rooks != 0
+}
+
 /// Picks the best remaining move on demand, so a node that cuts off early
 /// never scores (or sorts) the rest. The TT move is handed out before any
 /// scoring happens.

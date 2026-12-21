@@ -62,6 +62,10 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    UNC_W = 0, 0, 64;
+    LMR_FEW = 0, 0, 40;
+    THREAT_RFP = 0, 0, 200;
+    THREAT_NMP = 0, 0, 200;
     SEE_PIN = 0, 0, 1;
     QS_SEE = 0, 0, 200;
     HIST_KEEP = 128, 32, 128;

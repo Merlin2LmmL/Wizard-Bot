@@ -1,10 +1,10 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
-use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
+use super::ordering::{piece_to, piece_under_threat, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::params::*;
-use super::{lmr, lmr_fine, static_eval, MAX_PLY};
+use super::{lmr, lmr_fine, material_balance, static_eval, MAX_PLY};
 use crate::eval::MATE_SCORE;
 use crate::movegen::{compute_checking_squares, generate_legal_captures, generate_legal_moves, gives_check, is_in_check, see_ge};
 use crate::position::*;
@@ -181,6 +181,9 @@ pub(crate) fn negamax(
     state.local.stack[ply + 1].killers = [Move::NULL; 2];
     state.local.stack[ply + 2].cutoffs = 0;
     state.local.stack[ply].reduction = 0;
+    // How far the eval is from plain material: play that rests on compensation
+    // is judged less reliably, so it gets wider pruning margins.
+    let unclear = if UNC_W.get() != 0 && !in_check { (raw_eval - material_balance(pos)).abs().min(400) * UNC_W.get() / 64 } else { 0 };
     // Hindsight: judge the parent's reduction by what we see now.
     if X_HIND.get() != 0 && !root && !in_check && !singular_search && state.local.stack[ply - 1].static_eval != NO_EVAL {
         let delta = eval + state.local.stack[ply - 1].static_eval;
@@ -247,7 +250,10 @@ pub(crate) fn negamax(
             && depth <= S_RFP_DEPTH.get()
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
-            && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 + RFP_WORSEN.get() * opp_worsening as i32 >= beta
+            && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 - unclear + RFP_WORSEN.get() * opp_worsening as i32 >= beta
+            && (THREAT_RFP.get() == 0
+                || estimate - RFP_MARGIN.get() * (depth - improving as i32) - THREAT_RFP.get() >= beta
+                || !piece_under_threat(pos))
         {
             return (estimate + beta) / 2;
         }
@@ -281,6 +287,7 @@ pub(crate) fn negamax(
                 && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
         };
         if wanted
+            && (THREAT_NMP.get() == 0 || eval >= beta + THREAT_NMP.get() || !piece_under_threat(pos))
             && !tt_wins_piece
             && beta > -MATE_BOUND
             && ply > 0
@@ -430,6 +437,8 @@ pub(crate) fn negamax(
 
     let prev = prev_moves(&state.local.stack, ply);
     let killers = state.local.stack[ply].killers;
+    // with few moves to choose from each one deserves a closer look
+    let few_moves = (30 - list.count as i32).max(0) * LMR_FEW.get();
     let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev, threats, ply);
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
 
@@ -486,7 +495,7 @@ pub(crate) fn negamax(
                 } else {
                     // Futility pruning
                     // an eval the correction history had to move a lot is less trustworthy
-                    let mut futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
+                    let mut futility = eval + unclear + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
                     if FUT_HIST.get() != 0 && !in_check {
                         futility += history / FUT_HIST.get();
                     }
@@ -649,7 +658,7 @@ pub(crate) fn negamax(
                 }
                 if X_LMR.get() != 0 {
                     // finer terms in 1/256 plies, added to the base reduction
-                    let mut f = 0;
+                    let mut f = -few_moves;
                     if let Some(e) = tt.filter(|e| e.depth >= 0) {
                         if tt_score <= alpha {
                             f += LMR_TT_LE_ALPHA.get();

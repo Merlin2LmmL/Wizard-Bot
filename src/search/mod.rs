@@ -116,6 +116,14 @@ pub(crate) fn material(pos: &Position) -> i32 {
     total
 }
 
+/// Material lead of the side to move in centipawns.
+pub(crate) fn material_balance(pos: &Position) -> i32 {
+    const VALUES: [i32; 5] = [100, 320, 330, 500, 950];
+    let us = pos.side_to_move.idx();
+    let count = |c: usize, pt: usize| pos.pieces[c][pt].count_ones() as i32;
+    VALUES.iter().enumerate().map(|(pt, v)| v * (count(us, pt) - count(1 - us, pt))).sum()
+}
+
 /// NNUE eval, faded towards a draw as the fifty-move counter runs up.
 pub(crate) fn static_eval(pos: &mut Position) -> i32 {
     let mut v = evaluate(pos);
