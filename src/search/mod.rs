@@ -91,6 +91,21 @@ pub(crate) fn lmr(depth: i32, move_count: i32) -> i32 {
     table[depth.clamp(0, 63) as usize][move_count.clamp(0, 63) as usize] as i32
 }
 
+/// The same reduction in 1/256 plies, without rounding it down to whole ones.
+pub(crate) fn lmr_fine(depth: i32, move_count: i32) -> i32 {
+    static TABLE: std::sync::OnceLock<[[u16; 64]; 64]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [[0u16; 64]; 64];
+        for d in 1..64 {
+            for m in 1..64 {
+                t[d][m] = ((params::LMR_BASE.get() as f64 / 100.0 + (d as f64).ln() * (m as f64).ln() / (params::LMR_DIV.get() as f64 / 100.0)) * 256.0) as u16;
+            }
+        }
+        t
+    });
+    table[depth.clamp(0, 63) as usize][move_count.clamp(0, 63) as usize] as i32
+}
+
 /// Material on the board in pawns (both sides, 1/3/3/5/9), 78 at the start.
 pub(crate) fn material(pos: &Position) -> i32 {
     const VALUES: [i32; 5] = [1, 3, 3, 5, 9];

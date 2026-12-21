@@ -1,6 +1,7 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT4_W, CORR_CONT_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, TT_FIRST, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::thread_state::Frame;
 use std::mem::MaybeUninit;
 use crate::position::*;
 
@@ -9,8 +10,16 @@ const MAX_HISTORY: i32 = 16384;
 const PIECE_TO: usize = 768;
 const CORR_SIZE: usize = 16384;
 const PAWN_HIST: usize = 512;
-/// Piece-to of the moves 1, 2 and 4 plies back feed the quiet history.
-pub(crate) const PREV_PLIES: usize = 3;
+/// Piece-to of the moves these many plies back feed the quiet history.
+const PREV_DISTANCES: [usize; PREV_PLIES] = [1, 2, 4, 3, 6];
+pub(crate) const PREV_PLIES: usize = 5;
+/// The moves that led to the node at `ply`, by PREV_DISTANCES.
+pub(crate) type PrevMoves = [Option<usize>; PREV_PLIES];
+
+pub(crate) fn prev_moves(stack: &[Frame], ply: usize) -> PrevMoves {
+    let used = [true, true, true, CONT3_W.get() != 0, CONT6_W.get() != 0];
+    std::array::from_fn(|i| if used[i] && ply >= PREV_DISTANCES[i] { stack[ply - PREV_DISTANCES[i]].piece_to } else { None })
+}
 /// Plies near the root that keep their own from-to history.
 pub(crate) const LOW_PLIES: usize = 4;
 
@@ -19,7 +28,7 @@ pub struct History {
     /// [color][from attacked, to attacked][from][to]
     main: Box<[[[[i16; 64]; 64]; 4]; 2]>,
     capture: Box<[[i16; 8]; PIECE_TO]>,
-    /// [ply distance 1, 2, 4][previous piece-to][piece-to]
+    /// [PREV_DISTANCES][previous piece-to][piece-to]
     continuation: Vec<i16>,
     counter: Box<[Move; PIECE_TO]>,
     /// Indexed by pawn structure and piece-to, for quiet moves.
@@ -29,6 +38,10 @@ pub struct History {
     /// Eval correction keyed by the last two moves (piece-to two plies
     /// back, piece-to one ply back).
     cont_correction: Vec<i32>,
+    /// The same keyed by our moves four and two plies back.
+    cont4_correction: Vec<i32>,
+    /// Eval correction by where the knights, bishops and kings stand.
+    minor_correction: Box<[[i32; CORR_SIZE]; 2]>,
     /// [ply][from][to] for the first few plies, cleared every search: the
     /// moves that matter close to the root differ from the tree average.
     low_ply: Box<[[[i16; 64]; 64]; LOW_PLIES]>,
@@ -50,8 +63,34 @@ fn piece_index(pos: &Position, color: usize) -> usize {
     (h >> 50) as usize
 }
 
+fn minor_index(pos: &Position) -> usize {
+    let mut h = 0u64;
+    for (color, p) in pos.pieces.iter().enumerate() {
+        for pt in [PieceType::Knight, PieceType::Bishop, PieceType::King] {
+            h = (h ^ p[pt as usize]).wrapping_mul(0x9E37_79B9_7F4A_7C15 + 2 * color as u64);
+            h ^= h >> 29;
+        }
+    }
+    (h >> 50) as usize
+}
+
 fn correction_indices(pos: &Position) -> [usize; 3] {
     [pawn_index(pos), piece_index(pos, 0), piece_index(pos, 1)]
+}
+
+/// Piece-to pairs that key the continuation corrections: the moves two and
+/// one plies back, and those four and two plies back.
+#[derive(Clone, Copy)]
+pub(crate) struct LastMoves {
+    pair: Option<(usize, usize)>,
+    pair4: Option<(usize, usize)>,
+}
+
+impl LastMoves {
+    pub(crate) fn new(stack: &[Frame], ply: usize) -> Self {
+        let pair = |a: usize, b: usize| if ply >= a { stack[ply - a].piece_to.zip(stack[ply - b].piece_to) } else { None };
+        LastMoves { pair: pair(2, 1), pair4: if CORR_CONT4_DIV.get() != 0 { pair(4, 2) } else { None } }
+    }
 }
 
 /// Moves the entry towards the bonus, saturating at +/- MAX_HISTORY.
@@ -101,6 +140,8 @@ impl History {
             pawn: vec![0; PAWN_HIST * PIECE_TO],
             correction: Box::new([[[0; CORR_SIZE]; 2]; 3]),
             cont_correction: vec![0; PIECE_TO * PIECE_TO],
+            cont4_correction: vec![0; PIECE_TO * PIECE_TO],
+            minor_correction: Box::new([[0; CORR_SIZE]; 2]),
             low_ply: Box::new([[[0; 64]; 64]; LOW_PLIES]),
         }
     }
@@ -114,10 +155,10 @@ impl History {
     /// moves one, two and four plies back, `threats` the squares the
     /// opponent attacks (0 when the threat-aware history is off).
     #[inline]
-    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], threats: Bitboard) -> i32 {
+    pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: PrevMoves, threats: Bitboard) -> i32 {
         let mut score = self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize] as i32;
         let pt = piece_to(pos, m);
-        let weights = [CONT1_W.get(), CONT2_W.get(), CONT4_W.get()];
+        let weights = [CONT1_W.get(), CONT2_W.get(), CONT4_W.get(), CONT3_W.get(), CONT6_W.get()];
         for (i, p) in prev.into_iter().enumerate() {
             if let Some(p) = p {
                 score += self.continuation[Self::cont_index(i, p, pt)] as i32 * weights[i] / 16;
@@ -131,7 +172,7 @@ impl History {
         apply(&mut self.main[color][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
     }
 
-    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: [Option<usize>; PREV_PLIES], threats: Bitboard, bonus: i32) {
+    pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: PrevMoves, threats: Bitboard, bonus: i32) {
         apply(&mut self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
         let pt = piece_to(pos, m);
         for (i, p) in prev.into_iter().enumerate() {
@@ -143,7 +184,7 @@ impl History {
     }
 
     /// Continuation entries only, for a move whose reduced search failed high.
-    pub(crate) fn update_continuation(&mut self, prev: [Option<usize>; PREV_PLIES], pt: usize, bonus: i32) {
+    pub(crate) fn update_continuation(&mut self, prev: PrevMoves, pt: usize, bonus: i32) {
         for (i, p) in prev.into_iter().enumerate() {
             if let Some(p) = p {
                 apply(&mut self.continuation[Self::cont_index(i, p, pt)], bonus);
@@ -184,27 +225,41 @@ impl History {
 
     /// Static eval nudged by how far off it has been in similar positions.
     /// `last_moves` is the piece-to of the moves two plies and one ply back.
-    pub(crate) fn corrected_eval(&self, pos: &Position, raw: i32, last_moves: Option<(usize, usize)>) -> i32 {
+    pub(crate) fn corrected_eval(&self, pos: &Position, raw: i32, last: LastMoves) -> i32 {
         let stm = pos.side_to_move.idx();
         let [pawns, white, black] = correction_indices(pos);
         let c = &self.correction;
         let mut eval = raw + c[0][stm][pawns] / CORR_PAWN_DIV.get() + (c[1][stm][white] + c[2][stm][black]) / CORR_PIECE_DIV.get();
-        if let Some((a, b)) = last_moves {
+        if let Some((a, b)) = last.pair {
             if CORR_CONT_DIV.get() != 0 {
                 eval += self.cont_correction[a * PIECE_TO + b] / CORR_CONT_DIV.get();
             }
         }
+        if let Some((a, b)) = last.pair4 {
+            eval += self.cont4_correction[a * PIECE_TO + b] / CORR_CONT4_DIV.get();
+        }
+        if CORR_MINOR_DIV.get() != 0 {
+            eval += self.minor_correction[stm][minor_index(pos)] / CORR_MINOR_DIV.get();
+        }
         eval
     }
 
-    pub(crate) fn update_correction(&mut self, pos: &Position, diff: i32, depth: i32, last_moves: Option<(usize, usize)>) {
+    pub(crate) fn update_correction(&mut self, pos: &Position, diff: i32, depth: i32, last: LastMoves) {
         let bonus = (diff * depth / 8).clamp(-256, 256);
         let stm = pos.side_to_move.idx();
         for (table, index) in self.correction.iter_mut().zip(correction_indices(pos)) {
             let e = &mut table[stm][index];
             *e += bonus - *e * bonus.abs() / 1024;
         }
-        if let Some((a, b)) = last_moves {
+        if let Some((a, b)) = last.pair4 {
+            let e = &mut self.cont4_correction[a * PIECE_TO + b];
+            *e += bonus - *e * bonus.abs() / 1024;
+        }
+        if CORR_MINOR_DIV.get() != 0 {
+            let e = &mut self.minor_correction[stm][minor_index(pos)];
+            *e += bonus - *e * bonus.abs() / 1024;
+        }
+        if let Some((a, b)) = last.pair {
             if CORR_CONT_DIV.get() != 0 {
                 let e = &mut self.cont_correction[a * PIECE_TO + b];
                 *e += bonus - *e * bonus.abs() / 1024;
@@ -252,7 +307,7 @@ pub(crate) struct MovePicker<'a> {
     scores: [MaybeUninit<i32>; MAX_MOVES],
     tt_move: u16,
     killers: [Move; 2],
-    prev: [Option<usize>; PREV_PLIES],
+    prev: PrevMoves,
     threats: Bitboard,
     /// Distance from the root, for the low-ply history.
     ply: usize,
@@ -261,7 +316,7 @@ pub(crate) struct MovePicker<'a> {
 }
 
 impl<'a> MovePicker<'a> {
-    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: [Option<usize>; PREV_PLIES], threats: Bitboard, ply: usize) -> Self {
+    pub(crate) fn new(moves: &'a mut [Move], tt_move: u16, killers: [Move; 2], prev: PrevMoves, threats: Bitboard, ply: usize) -> Self {
         MovePicker {
             moves,
             scores: [MaybeUninit::uninit(); MAX_MOVES],
@@ -353,7 +408,7 @@ impl<'a> MovePicker<'a> {
             return None;
         }
         if !self.scored {
-            if false && self.next == 0 && self.tt_move != 0 {
+            if TT_FIRST.get() != 0 && self.next == 0 && self.tt_move != 0 {
                 if let Some(i) = self.moves.iter().position(|m| m.0 as u16 == self.tt_move) {
                     self.moves.swap(0, i);
                     self.next = 1;

@@ -22,7 +22,22 @@ macro_rules! params {
 }
 
 params! {
-    CUT_FIX = 1, 0, 1;
+    LMR_FINE = 0, 0, 1;
+    LMR_FINE_OFF = 0, -256, 256;
+    RE_SKIP = 0, 0, 1;
+    TT_FIRST = 0, 0, 1;
+    QS_CONT = 0, 0, 1;
+    PRIOR_CONT = 0, 0, 32;
+    PRIOR_MALUS = 0, 0, 32;
+    MALUS = 100, 20, 250;
+    MALUS_CAP = 100, 20, 250;
+    CONT3_W = 0, 0, 48;
+    CONT6_W = 0, 0, 48;
+    TT_BLEND = 0, 0, 1;
+    CORR_MINOR_DIV = 0, 0, 96;
+    CORR_CONT4_DIV = 0, 0, 96;
+    BEST_TT = 0, 0, 1000;
+    CUT_FIX = 1, 0, 2;
     S_IIR = 0, 0, 2;
     S_CHECK_DEPTH = 0, 0, 20;
     S_NEG2 = 1, 0, 1;

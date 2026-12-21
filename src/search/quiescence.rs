@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
-use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
-use super::params::{S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, PREV_PLIES};
+use super::params::{QS_CONT, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -68,7 +68,7 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
         best = -MATE_SCORE + ply as i32;
     } else {
         raw_eval = tt.map_or_else(|| static_eval(pos), |e| e.eval);
-        let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
+        let last_moves = LastMoves::new(&state.local.stack, ply);
         best = state.local.history.corrected_eval(pos, raw_eval, last_moves) + state.local.optimism(pos);
         if let Some(e) = tt {
             let score = score_from_tt(e.score, ply as i32);
@@ -96,7 +96,8 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
     let n = moves.len();
     let tt_move = tt.map_or(0, |e| e.best_move);
     let threats = if in_check { quiet_threats(pos) } else { 0 };
-    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], [None; PREV_PLIES], threats, ply);
+    let prev = if in_check && QS_CONT.get() != 0 { prev_moves(&state.local.stack, ply) } else { [None; PREV_PLIES] };
+    let mut picker = MovePicker::new(&mut moves[..n], tt_move, [Move::NULL; 2], prev, threats, ply);
 
     let futility_base = best + QS_FUT.get();
     let move_limit = QS_LMP.get();

@@ -1,10 +1,10 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
-use super::ordering::{piece_to, quiet_threats, MovePicker, LOW_PLIES, PREV_PLIES};
+use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::params::*;
-use super::{lmr, static_eval, MAX_PLY};
+use super::{lmr, lmr_fine, static_eval, MAX_PLY};
 use crate::eval::MATE_SCORE;
 use crate::movegen::{compute_checking_squares, generate_legal_captures, generate_legal_moves, gives_check, is_in_check, see_ge};
 use crate::position::*;
@@ -113,11 +113,7 @@ pub(crate) fn negamax(
             if S19_TTPRIOR.get() != 0 && tt_score >= beta && ply >= 1 {
                 let before = state.local.stack[ply - 1];
                 if !before.last_move.is_null() && before.move_count < 5 {
-                    let prev = [
-                        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
-                        if ply >= 3 { state.local.stack[ply - 3].piece_to } else { None },
-                        if ply >= 5 { state.local.stack[ply - 5].piece_to } else { None },
-                    ];
+                    let prev = prev_moves(&state.local.stack, ply - 1);
                     if let Some(pt) = before.piece_to {
                         state.local.history.update_continuation(prev, pt, -S19_TTPRIOR.get());
                     }
@@ -127,13 +123,12 @@ pub(crate) fn negamax(
             if TT_HIST.get() != 0 && tt_move != 0 && tt_score >= beta {
                 let mv = Move(tt_move as u32);
                 if !mv.flag().is_capture() && !mv.flag().is_promotion() {
-                    let prev = [
-                        if ply >= 1 { state.local.stack[ply - 1].piece_to } else { None },
-                        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
-                        if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
-                    ];
+                    let prev = prev_moves(&state.local.stack, ply);
                     state.local.history.update_quiet(pos, mv, prev, quiet_threats(pos), history_bonus(depth) * TT_HIST.get() / 16);
                 }
+            }
+            if TT_BLEND.get() != 0 && tt_score > beta && tt_score.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
+                return (tt_score * depth + beta) / (depth + 1);
             }
             return tt_score;
         }
@@ -153,7 +148,7 @@ pub(crate) fn negamax(
         // depth -1: only the eval is worth anything, the bound never cuts
         state.shared.store(pos.zobrist_key, -1, -MATE_SCORE, raw_eval, Bound::Upper, 0, is_pv);
     }
-    let last_moves = if ply >= 2 { state.local.stack[ply - 2].piece_to.zip(state.local.stack[ply - 1].piece_to) } else { None };
+    let last_moves = LastMoves::new(&state.local.stack, ply);
     // `correction` is what the correction history added to the raw eval
     let (eval, correction) = if in_check {
         (NO_EVAL, 0)
@@ -320,7 +315,7 @@ pub(crate) fn negamax(
                     return score;
                 }
                 // Deep cutoffs get verified by a search with null moves switched off.
-                state.local.nmp_min_ply = ply + 3 * (depth - r) as usize / 4;
+                state.local.nmp_min_ply = ply + 3 * (depth - r).max(0) as usize / 4;
                 let verified = negamax(pos, state, depth - r, beta - 1, beta, ply, false, Move::NULL);
                 state.local.nmp_min_ply = 0;
                 if state.local.stopped {
@@ -349,7 +344,7 @@ pub(crate) fn negamax(
         && !singular_search
         && depth >= S_PROBCUT_DEPTH.get()
         && beta.abs() < MATE_BOUND
-        && !tt.map_or(false, |e| (S19_PROBCUT.get() != 0 || e.depth >= depth - 3) && tt_score < probcut_beta)
+        && !tt.map_or(false, |e| e.depth >= if S19_PROBCUT.get() != 0 { 0 } else { depth - 3 } && tt_score < probcut_beta)
     {
         let mut noisy = MoveList::new();
         generate_legal_captures(pos, &mut noisy);
@@ -433,11 +428,7 @@ pub(crate) fn negamax(
         return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
     }
 
-    let prev = [
-        if ply >= 1 { state.local.stack[ply - 1].piece_to } else { None },
-        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
-        if ply >= 4 { state.local.stack[ply - 4].piece_to } else { None },
-    ];
+    let prev = prev_moves(&state.local.stack, ply);
     let killers = state.local.stack[ply].killers;
     let mut picker = MovePicker::new(list.as_mut_slice(), tt_move, killers, prev, threats, ply);
     let check_ctx = compute_checking_squares(pos, pos.side_to_move);
@@ -626,17 +617,26 @@ pub(crate) fn negamax(
         if !full_window {
             // Late move reductions
             let mut r = 0;
-            if depth >= S_LMR_MIN.get() && move_count > 1 + root as i32 {
+            let reducible = depth >= S_LMR_MIN.get() && move_count > 1 + root as i32;
+            if reducible {
                 r = lmr(depth, move_count);
-                if is_quiet {
+                // what is left of the base reduction after whole plies, in 1/256
+                let mut part = 128;
+                if LMR_FINE.get() != 0 {
+                    let base = lmr_fine(depth, move_count) / if is_quiet { 1 } else { 2 } - history * 256 / LMR_HIST_DIV.get();
+                    r = base >> 8;
+                    part = (base & 255) + LMR_FINE_OFF.get();
+                } else if is_quiet {
                     r -= history / LMR_HIST_DIV.get();
+                } else {
+                    r = r / 2 - history / LMR_HIST_DIV.get();
+                }
+                if is_quiet {
                     r += !improving as i32;
                     r += tt_capture as i32 * TT_CAPTURE_R.get();
                     if m == killers[0] || m == killers[1] {
                         r -= 1;
                     }
-                } else {
-                    r = r / 2 - history / LMR_HIST_DIV.get();
                 }
                 if cut_node {
                     r += 1;
@@ -688,7 +688,7 @@ pub(crate) fn negamax(
                     if cut_node {
                         f += S_CUT_R.get();
                     }
-                    r = ((r * 256 + f + 128) >> 8).max(-S19_LMREXT.get());
+                    r = ((r * 256 + f + part) >> 8).max(-S19_LMREXT.get());
                 }
                 if S_LMR.get() != 0 {
                     // the parent is far down its list, so this node was unlikely
@@ -703,7 +703,11 @@ pub(crate) fn negamax(
                 r = r.clamp(floor, (new_depth - 1).max(0));
             }
             state.local.stack[ply].reduction = r;
-            let child_cut = if super::params::CUT_FIX.get() != 0 { !cut_node } else { true };
+            let child_cut = match CUT_FIX.get() {
+                0 => true,
+                1 => !cut_node,
+                _ => reducible || !cut_node,
+            };
             score = -negamax(pos, state, new_depth - r, -alpha - 1, -alpha, ply + 1, child_cut, Move::NULL);
             state.local.stack[ply].reduction = 0;
             if r > 0 && score > alpha {
@@ -716,7 +720,10 @@ pub(crate) fn negamax(
                         re_depth -= 1;
                     }
                 }
-                score = -negamax(pos, state, re_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
+                // unless that is no deeper than what was just searched
+                if RE_SKIP.get() == 0 || re_depth > new_depth - r {
+                    score = -negamax(pos, state, re_depth, -alpha - 1, -alpha, ply + 1, !cut_node, Move::NULL);
+                }
                 if is_quiet && POST_LMR_HIST.get() != 0 {
                     state.local.history.update_continuation(prev, moved, POST_LMR_HIST.get());
                 }
@@ -784,11 +791,17 @@ pub(crate) fn negamax(
 
     if best >= beta {
         let stats = S_STATS.get() != 0;
-        let bonus = history_bonus(depth + (stats && best > beta + 45) as i32);
+        let level = depth + (stats && best > beta + 45) as i32;
+        let bonus = history_bonus(level) + if best_move.0 as u16 == tt_move { BEST_TT.get() } else { 0 };
+        let malus = ((HIST_BONUS_MUL.get() * level - HIST_BONUS_SUB.get()) * MALUS.get() / 100).min(HIST_BONUS_MAX.get() * MALUS_CAP.get() / 100);
         if stats && ply >= 1 && !singular_search {
             let before = state.local.stack[ply - 1];
             if !before.last_move.is_null() && (before.move_count <= 2 || before.last_move == before.killers[0]) {
                 state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, -history_bonus(depth + 1));
+                if let Some(pt) = before.piece_to.filter(|_| PRIOR_MALUS.get() != 0) {
+                    let prev = prev_moves(&state.local.stack, ply - 1);
+                    state.local.history.update_continuation(prev, pt, -history_bonus(depth + 1) * PRIOR_MALUS.get() / 16);
+                }
             }
         }
         if !best_move.flag().is_capture() && !best_move.flag().is_promotion() {
@@ -800,19 +813,19 @@ pub(crate) fn negamax(
             state.local.history.set_counter(prev[0], best_move);
             state.local.history.update_quiet(pos, best_move, prev, threats, bonus);
             for &q in &quiets[..n_quiets] {
-                state.local.history.update_quiet(pos, q, prev, threats, -bonus);
+                state.local.history.update_quiet(pos, q, prev, threats, -malus);
             }
             if LOW_PLY_W.get() != 0 && ply < LOW_PLIES {
                 state.local.history.update_low_ply(ply, best_move, bonus);
                 for &q in &quiets[..n_quiets] {
-                    state.local.history.update_low_ply(ply, q, -bonus);
+                    state.local.history.update_low_ply(ply, q, -malus);
                 }
             }
         } else if best_move.flag().is_capture() {
             state.local.history.update_capture(pos, best_move, bonus);
         }
         for &c in &captures[..n_captures] {
-            state.local.history.update_capture(pos, c, -bonus);
+            state.local.history.update_capture(pos, c, -malus);
         }
     }
 
@@ -831,6 +844,10 @@ pub(crate) fn negamax(
             }
             let bonus = history_bonus(depth) * w / 16;
             state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, bonus);
+            if let Some(pt) = before.piece_to.filter(|_| PRIOR_CONT.get() != 0) {
+                let prev = prev_moves(&state.local.stack, ply - 1);
+                state.local.history.update_continuation(prev, pt, history_bonus(depth) * PRIOR_CONT.get() / 16);
+            }
         }
     }
 
