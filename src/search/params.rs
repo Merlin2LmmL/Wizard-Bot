@@ -62,6 +62,13 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    LM = 0, 0, 1;
+    LM_SLOPE = 150, 0, 500;
+    LM_OFFSET = 0, -400, 600;
+    LM_DEEP = 20, 0, 60;
+    LM_PV = 150, 0, 600;
+    LM_TTPV = 60, 0, 600;
+    LM_CUT = 0, -300, 600;
     UNC_W = 0, 0, 64;
     LMR_FEW = 0, 0, 40;
     THREAT_RFP = 0, 0, 200;

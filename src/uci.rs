@@ -144,16 +144,16 @@ fn handle_setoption(state: &mut EngineState, line: &str) {
         }
     }
     let name = words.iter().position(|&w| w == "name").map(|i| words[i + 1..].iter().take_while(|&&w| w != "value").copied().collect::<Vec<_>>().join(" "));
-    let value = words.iter().position(|&w| w == "value").and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+    let value = words.iter().position(|&w| w == "value").and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<i32>().ok());
     match (name.as_deref().map(str::to_ascii_lowercase).as_deref(), value) {
         (Some("hash"), Some(mb)) => {
-            HASH_MB.store(mb.max(1), Ordering::Relaxed);
+            HASH_MB.store(mb.max(1) as usize, Ordering::Relaxed);
             state.search = SearchState::new();
         }
-        (Some("threads"), Some(n)) => THREADS.store(n, Ordering::Relaxed),
-        (Some("contempt"), Some(c)) => crate::search::CONTEMPT.store(c as i32, Ordering::Relaxed),
+        (Some("threads"), Some(n)) => THREADS.store(n.max(0) as usize, Ordering::Relaxed),
+        (Some("contempt"), Some(c)) => crate::search::CONTEMPT.store(c, Ordering::Relaxed),
         (Some(name), Some(v)) => {
-            crate::search::params::set(name, v as i32);
+            crate::search::params::set(name, v);
         }
         _ => {}
     }

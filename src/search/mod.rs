@@ -15,6 +15,7 @@ mod iterative_deepening;
 mod negamax;
 mod ordering;
 mod quiescence;
+mod reduction;
 mod thread_state;
 mod tt;
 

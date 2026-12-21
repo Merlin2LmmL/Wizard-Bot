@@ -1,6 +1,7 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
 use super::ordering::{piece_to, piece_under_threat, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
+use super::reduction::{reduction, Features};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::params::*;
@@ -614,6 +615,32 @@ pub(crate) fn negamax(
         let mut new_depth = depth - 1 + extension;
         let nodes_before = state.local.nodes;
 
+        let reducible = depth >= S_LMR_MIN.get() && move_count > 1 + root as i32;
+        // reduction by the fitted model, which has to look before the move is made
+        let modelled = if LM.get() != 0 && reducible && depth >= 3 {
+            let f = Features {
+                depth,
+                move_count,
+                is_quiet,
+                history,
+                eval_minus_alpha: if in_check { 0 } else { eval - alpha },
+                correction: correction.abs(),
+                parent_move_count: if root { 0 } else { state.local.stack[ply - 1].move_count },
+                is_pv,
+                cut_node,
+                tt_pv,
+                checks,
+                killer: m == killers[0] || m == killers[1],
+                from_attacked: threats >> m.from_sq() & 1 != 0,
+                to_attacked: threats >> m.to_sq() & 1 != 0,
+                piece: m.piece() as usize,
+                tt_fails_low: tt.map_or(false, |e| e.depth >= 0 && tt_score <= alpha),
+                wins_exchange: see_ge(pos, m, 0),
+            };
+            Some(reduction(&f))
+        } else {
+            None
+        };
         state.shared.tt.prefetch(pos.key_after(m));
         let moved = piece_to(pos, m);
         state.local.stack[ply].piece_to = Some(moved);
@@ -626,8 +653,9 @@ pub(crate) fn negamax(
         if !full_window {
             // Late move reductions
             let mut r = 0;
-            let reducible = depth >= S_LMR_MIN.get() && move_count > 1 + root as i32;
-            if reducible {
+            if let Some(fine) = modelled {
+                r = ((fine + 128) >> 8).clamp(0, (new_depth - 1).max(0));
+            } else if reducible {
                 r = lmr(depth, move_count);
                 // what is left of the base reduction after whole plies, in 1/256
                 let mut part = 128;
