@@ -130,6 +130,39 @@ pub fn apply_feature(accum: &mut Accumulator, ft: &FeatureTransformer, index: u3
     }
 }
 
+/// Any number of changes at once. Goes through the accumulator in slices that
+/// fit into the registers, instead of loading and storing it per feature.
+pub fn apply_changes(accum: &mut Accumulator, ft: &FeatureTransformer, adds: &[u32], subs: &[u32]) {
+    const SLICE: usize = 128;
+    for start in (0..HALF_DIMENSIONS).step_by(SLICE) {
+        let part: &mut [i16; SLICE] = (&mut accum.accumulation[start..start + SLICE]).try_into().unwrap();
+        let mut sum = *part;
+        for &i in adds {
+            let col: &[i16; SLICE] = ft.weight_column(i)[start..start + SLICE].try_into().unwrap();
+            for (s, &w) in sum.iter_mut().zip(col) {
+                *s = s.wrapping_add(w);
+            }
+        }
+        for &i in subs {
+            let col: &[i16; SLICE] = ft.weight_column(i)[start..start + SLICE].try_into().unwrap();
+            for (s, &w) in sum.iter_mut().zip(col) {
+                *s = s.wrapping_sub(w);
+            }
+        }
+        *part = sum;
+    }
+    for &i in adds {
+        for (s, &w) in accum.psqt_accumulation.iter_mut().zip(ft.psqt_row(i)) {
+            *s = s.wrapping_add(w);
+        }
+    }
+    for &i in subs {
+        for (s, &w) in accum.psqt_accumulation.iter_mut().zip(ft.psqt_row(i)) {
+            *s = s.wrapping_sub(w);
+        }
+    }
+}
+
 /// `next = prev + adds - subs`, in a single pass for the common move shapes.
 pub fn apply_delta(prev: &Accumulator, next: &mut Accumulator, ft: &FeatureTransformer, adds: &[u32], subs: &[u32]) {
     #[inline(always)]

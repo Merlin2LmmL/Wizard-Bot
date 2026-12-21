@@ -1,25 +1,65 @@
 //! Search constants that can be changed at runtime with `setoption`, so
 //! they can be tuned by playing games instead of guessing.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(not(feature = "fixed-params"))]
+mod kind {
+    use std::sync::atomic::{AtomicI32, Ordering};
 
-pub struct Param(AtomicI32);
+    pub struct Param(AtomicI32);
 
-impl Param {
-    #[inline(always)]
-    pub fn get(&self) -> i32 {
-        self.0.load(Ordering::Relaxed)
+    impl Param {
+        pub const fn new(value: i32) -> Self {
+            Param(AtomicI32::new(value))
+        }
+        #[inline(always)]
+        pub fn get(&self) -> i32 {
+            self.0.load(Ordering::Relaxed)
+        }
+        pub fn set(&self, value: i32) {
+            self.0.store(value, Ordering::Relaxed);
+        }
     }
+
+    macro_rules! params {
+        ($($name:ident = $default:expr, $min:expr, $max:expr;)*) => {
+            $(pub static $name: Param = Param::new($default);)*
+
+            /// name, parameter, default, min, max
+            pub static ALL: &[(&str, &Param, i32, i32, i32)] = &[$((stringify!($name), &$name, $default, $min, $max),)*];
+        };
+    }
+    pub(super) use params;
 }
 
-macro_rules! params {
-    ($($name:ident = $default:expr, $min:expr, $max:expr;)*) => {
-        $(pub static $name: Param = Param(AtomicI32::new($default));)*
+/// For playing: every parameter is a constant the compiler can fold, and
+/// switches that are off cost nothing.
+#[cfg(feature = "fixed-params")]
+mod kind {
+    pub struct Param(i32);
 
-        /// name, parameter, default, min, max
-        pub static ALL: &[(&str, &Param, i32, i32, i32)] = &[$((stringify!($name), &$name, $default, $min, $max),)*];
-    };
+    impl Param {
+        pub const fn new(value: i32) -> Self {
+            Param(value)
+        }
+        #[inline(always)]
+        pub const fn get(&self) -> i32 {
+            self.0
+        }
+        pub fn set(&self, _: i32) {}
+    }
+
+    macro_rules! params {
+        ($($name:ident = $default:expr, $min:expr, $max:expr;)*) => {
+            $(#[allow(dead_code)] pub const $name: Param = Param::new($default);)*
+
+            pub static ALL: &[(&str, &Param, i32, i32, i32)] = &[];
+        };
+    }
+    pub(super) use params;
 }
+
+use kind::params;
+pub use kind::Param;
 
 params! {
     LMR_FINE = 0, 0, 1;
@@ -195,7 +235,7 @@ params! {
 pub fn set(name: &str, value: i32) -> bool {
     match ALL.iter().find(|p| p.0.eq_ignore_ascii_case(name)) {
         Some(&(_, param, _, min, max)) => {
-            param.0.store(value.clamp(min, max), Ordering::Relaxed);
+            param.set(value.clamp(min, max));
             true
         }
         None => false,

@@ -24,6 +24,8 @@ serde_json = "1.0"
 
 [features]
 parallel-search = ["rayon"]
+# search parameters as constants: faster, but no setoption for them
+fixed-params = []
 
 [profile.release]
 opt-level = 3

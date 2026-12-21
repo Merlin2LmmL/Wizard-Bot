@@ -135,20 +135,28 @@ impl NnueStack {
     fn refresh(&mut self, ft: &FeatureTransformer, p: usize, pieces: &[[u64; 6]; 2], ksq: u8) {
         let cached = self.cache[p * 64 + ksq as usize]
             .get_or_insert_with(|| Box::new(Cached { acc: Accumulator::from_biases(ft), pieces: [[0; 6]; 2] }));
+        let (mut adds, mut subs) = ([0u32; 32], [0u32; 32]);
+        let (mut n_adds, mut n_subs) = (0, 0);
         for color in 0..2 {
             for piece in 0..6 {
                 let now = pieces[color][piece];
-                let before = cached.pieces[color][piece];
-                let mut changed = now ^ before;
+                let mut changed = now ^ cached.pieces[color][piece];
                 while changed != 0 {
                     let square = changed.trailing_zeros() as u8;
                     changed &= changed - 1;
-                    let c = Change { color: color as u8, piece: piece as u8, square };
-                    accum::apply_feature(&mut cached.acc, ft, feature(p, c, ksq), now >> square & 1 != 0);
+                    let index = feature(p, Change { color: color as u8, piece: piece as u8, square }, ksq);
+                    if now >> square & 1 != 0 {
+                        adds[n_adds] = index;
+                        n_adds += 1;
+                    } else {
+                        subs[n_subs] = index;
+                        n_subs += 1;
+                    }
                 }
                 cached.pieces[color][piece] = now;
             }
         }
+        accum::apply_changes(&mut cached.acc, ft, &adds[..n_adds], &subs[..n_subs]);
         let e = &mut self.entries[self.top];
         e.acc[p].clone_from(&cached.acc);
         e.computed[p] = true;
