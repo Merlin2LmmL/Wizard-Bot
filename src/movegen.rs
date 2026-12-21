@@ -1,5 +1,6 @@
 use crate::bitboard::*;
 use crate::position::*;
+use crate::search::params::SEE_PIN;
 
 /// Attackers of `square` by `attacker_color`, given an (optionally
 /// overridden) occupancy bitboard. This is the single function used for
@@ -635,6 +636,24 @@ pub fn see(pos: &Position, m: Move) -> i32 {
     gain[0]
 }
 
+/// Pieces of `color` that are pinned to their king, and what pins them.
+fn pins_on(pos: &Position, color: Color) -> (Bitboard, Bitboard) {
+    let ksq = pos.king_square[color.idx()];
+    let theirs = &pos.pieces[color.opponent().idx()];
+    let mut snipers = (rook_attacks(ksq, 0) & (theirs[PieceType::Rook as usize] | theirs[PieceType::Queen as usize]))
+        | (bishop_attacks(ksq, 0) & (theirs[PieceType::Bishop as usize] | theirs[PieceType::Queen as usize]));
+    let (mut pinned, mut pinners) = (0, 0);
+    while snipers != 0 {
+        let s = pop_lsb(&mut snipers);
+        let between = ray_between(ksq, s) & pos.occ_all;
+        if between.count_ones() == 1 && between & pos.occ[color.idx()] != 0 {
+            pinned |= between;
+            pinners |= bit(s);
+        }
+    }
+    (pinned, pinners)
+}
+
 /// Does `m` win at least `threshold` centipawns once all recaptures on the
 /// target square are played out? Works for quiet moves too.
 pub fn see_ge(pos: &Position, m: Move, threshold: i32) -> bool {
@@ -656,11 +675,22 @@ pub fn see_ge(pos: &Position, m: Move, threshold: i32) -> bool {
     let mut occ = (pos.occ_all & !bit(from)) | bit(to);
     let mut side = pos.side_to_move;
     let mut result = true;
+    let mut pins = [None; 2];
     loop {
         side = side.opponent();
-        let attackers = attackers_of(pos, side, to, occ) & occ & !bit(to);
+        let mut attackers = attackers_of(pos, side, to, occ) & occ & !bit(to);
         if attackers == 0 {
             break;
+        }
+        if SEE_PIN.get() != 0 {
+            // a pinned piece can't take part while its pinner stands
+            let (pinned, pinners) = *pins[side.idx()].get_or_insert_with(|| pins_on(pos, side));
+            if pinners & occ != 0 {
+                attackers &= !pinned;
+                if attackers == 0 {
+                    break;
+                }
+            }
         }
         result = !result;
         // least valuable attacker first

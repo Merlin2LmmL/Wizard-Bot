@@ -93,6 +93,7 @@ impl ThreadLocalSearch {
     /// Forgets what belonged to the last search only.
     pub(crate) fn clear_line(&mut self) {
         self.history.clear_low_ply();
+        self.history.fade();
         for frame in self.stack.iter_mut() {
             frame.killers = [Move::NULL; 2];
             frame.piece_to = None;

@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
 use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, PREV_PLIES};
-use super::params::{QS_CONT, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::params::{QS_CONT, QS_SEE, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -110,7 +110,7 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
     let mut quiet_evasions = 0;
     while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
-            if !see_ge(pos, m, 0) {
+            if !see_ge(pos, m, -QS_SEE.get()) {
                 continue;
             }
             if let Some(ctx) = &check_ctx {

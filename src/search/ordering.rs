@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, TT_FIRST, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
 use super::thread_state::Frame;
 use std::mem::MaybeUninit;
 use crate::position::*;
@@ -205,6 +205,15 @@ impl History {
 
     pub(crate) fn update_low_ply(&mut self, ply: usize, m: Move, bonus: i32) {
         apply(&mut self.low_ply[ply][m.from_sq() as usize][m.to_sq() as usize], bonus);
+    }
+
+    /// Fades the from-to history at the start of a search, so what the last
+    /// position taught gives way sooner.
+    pub(crate) fn fade(&mut self) {
+        let keep = HIST_KEEP.get();
+        if keep < 128 {
+            self.main.iter_mut().flatten().flatten().flatten().for_each(|v| *v = (*v as i32 * keep / 128) as i16);
+        }
     }
 
     pub(crate) fn clear_low_ply(&mut self) {

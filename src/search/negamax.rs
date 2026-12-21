@@ -644,7 +644,7 @@ pub(crate) fn negamax(
                 if is_pv {
                     r -= 1;
                 }
-                if checks || in_check {
+                if in_check || checks && LMR_CHECK.get() != 0 {
                     r -= 1;
                 }
                 if X_LMR.get() != 0 {

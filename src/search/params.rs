@@ -62,6 +62,10 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    SEE_PIN = 0, 0, 1;
+    QS_SEE = 0, 0, 200;
+    HIST_KEEP = 128, 32, 128;
+    LMR_CHECK = 1, 0, 1;
     LMR_FINE = 0, 0, 1;
     LMR_FINE_OFF = 0, -256, 256;
     RE_SKIP = 0, 0, 1;
