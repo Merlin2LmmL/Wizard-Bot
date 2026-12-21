@@ -216,6 +216,73 @@ def ratelimit_of(response):
         return {}
 
 
+def position_after(fen, moves):
+    """The FEN after playing `moves`, good enough for the tablebase: castling
+    rights are left out, since it has no positions with them."""
+    if fen == "startpos":
+        fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    fields = fen.split()
+    board = {}
+    for rank, row in zip("87654321", fields[0].split("/")):
+        file = 0
+        for c in row:
+            if c.isdigit():
+                file += int(c)
+            else:
+                board["abcdefgh"[file] + rank] = c
+                file += 1
+    white = fields[1] == "w"
+    ep = fields[3] if len(fields) > 3 else "-"
+    clock = int(fields[4]) if len(fields) > 4 else 0
+    for move in moves:
+        start, end = move[:2], move[2:4]
+        piece = board.pop(start)
+        clock = 0 if piece in "Pp" or end in board else clock + 1
+        if piece in "Pp" and end == ep:
+            board.pop(end[0] + start[1])
+        if piece in "Kk" and start[0] == "e" and end[0] in "gc":
+            rook, to = ("h", "f") if end[0] == "g" else ("a", "d")
+            board[to + start[1]] = board.pop(rook + start[1])
+        board[end] = (move[4].upper() if piece == "P" else move[4]) if len(move) > 4 else piece
+        ep = "-"
+        if piece in "Pp" and abs(int(start[1]) - int(end[1])) == 2:
+            enemy = "p" if piece == "P" else "P"
+            if any(board.get(chr(ord(end[0]) + d) + end[1]) == enemy for d in (-1, 1)):
+                ep = start[0] + "36"[piece == "p"]
+        white = not white
+    rows = []
+    for rank in "87654321":
+        row = "".join(board.get(f + rank, "1") for f in "abcdefgh")
+        rows.append(re.sub("1+", lambda m: str(len(m.group())), row))
+    return f"{'/'.join(rows)} {'w' if white else 'b'} - {ep} {clock} 1", len(board)
+
+
+class Tablebase:
+    """Perfect play with seven pieces or fewer, looked up at Lichess."""
+    URL = "https://tablebase.lichess.ovh/standard"
+
+    def __init__(self):
+        self.failures = 0
+
+    def moves(self, fen, moves, time_left):
+        """The result with best play and the moves that keep it, best first."""
+        if self.failures >= 3 or time_left < 5000:
+            return None, []
+        position, pieces = position_after(fen, moves)
+        if pieces > 7:
+            return None, []
+        try:
+            response = requests.get(self.URL, params={"fen": position}, timeout=1.5)
+            response.raise_for_status()
+            found = response.json()
+            best = [m["uci"] for m in found["moves"] if m["category"] == found["moves"][0]["category"]]
+            return found["category"], best
+        except (requests.RequestException, ValueError, KeyError, IndexError) as error:
+            self.failures += 1
+            log.warning("Tablebase: %s", error)
+            return None, []
+
+
 class Engine:
     def __init__(self, path, cores):
         self.pondering = False
@@ -299,6 +366,7 @@ class Game(threading.Thread):
         self.finished = False
         self.live = {}
         self.evals = {}  # ply -> the engine's score from our side
+        self.tablebase = Tablebase()
         self.log = logging.getLogger(f"game.{game_id}")
         self.log.propagate = False
         self.log.setLevel(logging.INFO)
@@ -388,7 +456,15 @@ class Game(threading.Thread):
         overhead = self.bot.config["engine"]["move_overhead_ms"]
         wtime, btime = (max(100, state[k] - overhead) for k in ("wtime", "btime"))
         started = time.time()
-        move, info, reply = engine.best_move(fen, moves, wtime, btime, state["winc"], state["binc"])
+        result, best = self.tablebase.moves(fen, moves, wtime if white_to_move else btime)
+        if result == "win":
+            engine.stop_ponder()
+            move, info, reply = best[0], "tablebase win", None
+        else:
+            move, info, reply = engine.best_move(fen, moves, wtime, btime, state["winc"], state["binc"])
+            if result == "draw" and move not in best:
+                self.log.info("%s would lose, the tablebase draws with %s", move, best[0])
+                move, reply = best[0], None
         spent = int((time.time() - started) * 1000)
         self.log.info("%3d. %-5s %s", len(moves) // 2 + 1, move, info)
         score = re.search(r"depth (\d+) .*?score (cp|mate) (-?\d+)", info)
