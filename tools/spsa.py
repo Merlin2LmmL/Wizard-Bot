@@ -31,10 +31,10 @@ else:
 
 def play(k, plus, minus):
     def side(name, values):
-        return ["-engine", "name=" + name, "cmd=" + cfg["bin"], *["option.%s=%d" % kv for kv in values.items()]]
+        return ["-engine", "name=" + name, "cmd=" + cfg["bin"], *cfg.get("engine", []), *["option.%s=%d" % kv for kv in values.items()]]
 
     cmd = [cfg["fastchess"], *side("plus", plus), *side("minus", minus),
-           "-each", "proto=uci", "tc=" + cfg["tc"], "option.Threads=1", "option.Hash=16",
+           "-each", "proto=uci", "tc=" + cfg["tc"], *([] if "engine" in cfg else ["option.Threads=1", "option.Hash=16"]),
            *["option." + o for o in cfg.get("common", "").split()],
            "-rounds", "1", "-games", "2", "-repeat", "-concurrency", "1", "-recover",
            "-resign", "movecount=3", "score=500", "twosided=true",
