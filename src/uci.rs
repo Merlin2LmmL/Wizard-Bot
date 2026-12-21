@@ -1,5 +1,5 @@
 use crate::position::*;
-use crate::search::{CLOCK_START_BITS, HARD_DEADLINE_BITS, PONDER_HARD_MS, PONDER_SOFT_MS, iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
+use crate::search::{MAX_DEPTH, CLOCK_START_BITS, HARD_DEADLINE_BITS, PONDER_HARD_MS, PONDER_SOFT_MS, iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
 use crate::book;
 use std::sync::atomic::Ordering;
 
@@ -216,7 +216,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     let token = GO_TOKEN.fetch_add(1, Ordering::SeqCst) + 1;
     state.search.shared.new_generation();
 
-    let mut max_depth = 32i32;
+    let mut max_depth = MAX_DEPTH;
     let mut node_limit = 0u64;
     let mut movetime_ms: Option<f64> = None;
     let mut infinite = false;
@@ -353,7 +353,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         }
         soft_deadline_ms = now + soft.min(hard);
         now + hard
-    } else if max_depth < 32 || node_limit > 0 {
+    } else if max_depth < MAX_DEPTH || node_limit > 0 {
         // Pure fixed-depth or fixed-node search: no clock.
         now + HARD_CAP_MS
     } else {
@@ -383,6 +383,17 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     crate::search::NODE_LIMIT.store(node_limit, Ordering::Relaxed);
     let limits = SearchLimits { max_depth, deadline_ms };
     let best_move = iterative_deepening(&mut state.pos, &mut state.search, limits, token, |line| send(line));
+
+    // The move may only go out once the GUI ends the search or the opponent
+    // has played, even if there was nothing left to search.
+    #[cfg(not(target_arch = "wasm32"))]
+    while (infinite || ponder)
+        && !STOP_FLAG.load(Ordering::Relaxed)
+        && !crate::search::QUIT.load(Ordering::Relaxed)
+        && !(ponder && CLOCK_START_BITS.load(Ordering::Relaxed) != 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     if best_move.is_null() {
         // Terminal: no legal moves. Determine checkmate vs stalemate.

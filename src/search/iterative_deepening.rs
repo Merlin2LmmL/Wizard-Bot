@@ -1,7 +1,7 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState};
 use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
-use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_PLY, SOFT_DEADLINE_BITS, STOP_FLAG};
+use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_DEPTH, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
 use crate::position::*;
@@ -112,7 +112,7 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
     let mut changes = 0.0;
     // running average of the iteration scores, seeded with the last search
     let mut average = state.local.prev_score;
-    for depth in 1..=max_depth.min(MAX_PLY as i32 - 8) {
+    for depth in 1..=max_depth.min(MAX_DEPTH) {
         if depth > 1 && (STOP_FLAG.load(Ordering::Relaxed) || state.local.go_token != GO_TOKEN.load(Ordering::Relaxed)) {
             break;
         }

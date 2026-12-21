@@ -27,6 +27,8 @@ use crate::position::Position;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+/// Input has ended, so nothing will stop an endless search any more.
+pub static QUIT: AtomicBool = AtomicBool::new(false);
 pub static NODE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GO_TOKEN: AtomicU32 = AtomicU32::new(0);
 /// f64 bits of the "don't start another iteration after this" time (0 = none).
@@ -71,6 +73,8 @@ pub static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 pub(crate) const MAX_PLY: usize = 128;
 pub(crate) const MAX_MATE_PLY: i32 = 1000;
+/// Deepest iteration, leaving room for extensions below MAX_PLY.
+pub const MAX_DEPTH: i32 = MAX_PLY as i32 - 8;
 
 /// Late move reduction for the `move_count`th move at `depth`.
 pub(crate) fn lmr(depth: i32, move_count: i32) -> i32 {

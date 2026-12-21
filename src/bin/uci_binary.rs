@@ -1,4 +1,4 @@
-use wizardbot_engine::search::{GO_TOKEN, STOP_FLAG};
+use wizardbot_engine::search::{GO_TOKEN, QUIT, STOP_FLAG};
 use wizardbot_engine::uci::{EngineState, handle_uci_line};
 use std::io::{self, BufRead};
 use std::sync::atomic::Ordering;
@@ -17,10 +17,16 @@ fn main() {
                 GO_TOKEN.fetch_add(1, Ordering::SeqCst);
             } else if line.trim() == "ponderhit" {
                 wizardbot_engine::search::ponderhit();
-            } else if tx.send(line).is_err() {
-                break;
+            } else {
+                if line.trim() == "quit" {
+                    QUIT.store(true, Ordering::SeqCst);
+                }
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
         }
+        QUIT.store(true, Ordering::SeqCst);
     });
     for line in rx {
         if line.trim() == "quit" {
