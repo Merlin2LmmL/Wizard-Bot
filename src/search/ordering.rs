@@ -34,14 +34,14 @@ pub struct History {
     /// Indexed by pawn structure and piece-to, for quiet moves.
     pawn: Vec<i16>,
     /// Indexed by pawn structure, white pieces and black pieces.
-    correction: Box<[[[i32; CORR_SIZE]; 2]; 3]>,
+    correction: Box<[[[i16; CORR_SIZE]; 2]; 3]>,
     /// Eval correction keyed by the last two moves (piece-to two plies
     /// back, piece-to one ply back).
-    cont_correction: Vec<i32>,
+    cont_correction: Vec<i16>,
     /// The same keyed by our moves four and two plies back.
-    cont4_correction: Vec<i32>,
+    cont4_correction: Vec<i16>,
     /// Eval correction by where the knights, bishops and kings stand.
-    minor_correction: Box<[[i32; CORR_SIZE]; 2]>,
+    minor_correction: Box<[[i16; CORR_SIZE]; 2]>,
     /// [ply][from][to] for the first few plies, cleared every search: the
     /// moves that matter close to the root differ from the tree average.
     low_ply: Box<[[[i16; 64]; 64]; LOW_PLIES]>,
@@ -98,6 +98,13 @@ impl LastMoves {
 fn apply(entry: &mut i16, bonus: i32) {
     let v = *entry as i32;
     *entry = (v + bonus - v * bonus.abs() / MAX_HISTORY) as i16;
+}
+
+/// The same for a correction entry, which stays within +/- 1024.
+#[inline]
+fn nudge(entry: &mut i16, bonus: i32) {
+    let v = *entry as i32;
+    *entry = (v + bonus - v * bonus.abs() / 1024) as i16;
 }
 
 /// Which of the four main-history tables a quiet move uses: whether it
@@ -229,17 +236,17 @@ impl History {
         let stm = pos.side_to_move.idx();
         let [pawns, white, black] = correction_indices(pos);
         let c = &self.correction;
-        let mut eval = raw + c[0][stm][pawns] / CORR_PAWN_DIV.get() + (c[1][stm][white] + c[2][stm][black]) / CORR_PIECE_DIV.get();
+        let mut eval = raw + c[0][stm][pawns] as i32 / CORR_PAWN_DIV.get() + (c[1][stm][white] as i32 + c[2][stm][black] as i32) / CORR_PIECE_DIV.get();
         if let Some((a, b)) = last.pair {
             if CORR_CONT_DIV.get() != 0 {
-                eval += self.cont_correction[a * PIECE_TO + b] / CORR_CONT_DIV.get();
+                eval += self.cont_correction[a * PIECE_TO + b] as i32 / CORR_CONT_DIV.get();
             }
         }
         if let Some((a, b)) = last.pair4 {
-            eval += self.cont4_correction[a * PIECE_TO + b] / CORR_CONT4_DIV.get();
+            eval += self.cont4_correction[a * PIECE_TO + b] as i32 / CORR_CONT4_DIV.get();
         }
         if CORR_MINOR_DIV.get() != 0 {
-            eval += self.minor_correction[stm][minor_index(pos)] / CORR_MINOR_DIV.get();
+            eval += self.minor_correction[stm][minor_index(pos)] as i32 / CORR_MINOR_DIV.get();
         }
         eval
     }
@@ -249,20 +256,20 @@ impl History {
         let stm = pos.side_to_move.idx();
         for (table, index) in self.correction.iter_mut().zip(correction_indices(pos)) {
             let e = &mut table[stm][index];
-            *e += bonus - *e * bonus.abs() / 1024;
+            nudge(e, bonus);
         }
         if let Some((a, b)) = last.pair4 {
             let e = &mut self.cont4_correction[a * PIECE_TO + b];
-            *e += bonus - *e * bonus.abs() / 1024;
+            nudge(e, bonus);
         }
         if CORR_MINOR_DIV.get() != 0 {
             let e = &mut self.minor_correction[stm][minor_index(pos)];
-            *e += bonus - *e * bonus.abs() / 1024;
+            nudge(e, bonus);
         }
         if let Some((a, b)) = last.pair {
             if CORR_CONT_DIV.get() != 0 {
                 let e = &mut self.cont_correction[a * PIECE_TO + b];
-                *e += bonus - *e * bonus.abs() / 1024;
+                nudge(e, bonus);
             }
         }
     }

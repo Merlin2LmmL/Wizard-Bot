@@ -10,6 +10,7 @@
 //   inference.rs   -> nnue_architecture.h (Network) + evaluate_nnue.cpp (Eval::NNUE::evaluate)
 
 pub mod accum;
+pub mod aligned;
 pub mod features;
 pub mod inference;
 pub mod layers;

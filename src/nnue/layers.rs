@@ -14,6 +14,7 @@
 // `affine_transform_non_ssse3<InputDimensions, PaddedInputDimensions,
 // OutputDimensions>(output, weights, biases, input)` in its #else branch).
 
+use crate::nnue::aligned::Aligned;
 use crate::nnue::loader::Reader;
 
 /// ceil_to_multiple, Stockfish/src/nnue/nnue_common.h:84-87
@@ -28,6 +29,25 @@ pub const MAX_SIMD_WIDTH: usize = 32;
 
 /// Output count of the layer that uses the sparse path.
 const SPARSE_OUTPUTS: usize = 16;
+
+/// For every 8-bit mask the positions of its set bits, lowest first.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+static BLOCK_LISTS: [[u16; 8]; 256] = {
+    let mut lists = [[0u16; 8]; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let (mut bit, mut n) = (0, 0);
+        while bit < 8 {
+            if mask >> bit & 1 != 0 {
+                lists[mask][n] = bit as u16;
+                n += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    lists
+};
 
 /// A fully-connected (affine) layer with InputDimensions -> OutputDimensions,
 /// generic over both the AffineTransform "small input" specialization and
@@ -50,11 +70,11 @@ pub struct AffineLayer {
     pub input_dimensions: usize,
     pub output_dimensions: usize,
     pub padded_input_dimensions: usize,
-    pub biases: Vec<i32>,
-    pub weights: Vec<i8>, // [output_dimensions * padded_input_dimensions]
+    pub biases: Aligned<i32>,
+    pub weights: Aligned<i8>, // [output_dimensions * padded_input_dimensions]
     /// The weights regrouped by block of four inputs, so a block that is all
     /// zero can be skipped. Only built for the large first layer.
-    sparse_weights: Vec<i8>,
+    sparse_weights: Aligned<i8>,
 }
 
 impl AffineLayer {
@@ -64,9 +84,9 @@ impl AffineLayer {
             input_dimensions,
             output_dimensions,
             padded_input_dimensions,
-            biases: vec![0; output_dimensions],
-            weights: vec![0; output_dimensions * padded_input_dimensions],
-            sparse_weights: Vec::new(),
+            biases: Aligned::zeroed(output_dimensions),
+            weights: Aligned::zeroed(output_dimensions * padded_input_dimensions),
+            sparse_weights: Aligned::zeroed(0),
         }
     }
 
@@ -106,7 +126,7 @@ impl AffineLayer {
 
     fn build_sparse_weights(&mut self) {
         let blocks = self.input_dimensions / 4;
-        self.sparse_weights = vec![0; blocks * SPARSE_OUTPUTS * 4];
+        self.sparse_weights = Aligned::zeroed(blocks * SPARSE_OUTPUTS * 4);
         for block in 0..blocks {
             for out in 0..SPARSE_OUTPUTS {
                 for k in 0..4 {
@@ -150,40 +170,53 @@ impl AffineLayer {
     unsafe fn propagate_sparse_avx2(&self, input: &[u8], output: &mut [i32]) {
         use std::arch::x86_64::*;
         assert!(input.len() >= self.input_dimensions && output.len() >= SPARSE_OUTPUTS);
+        // first note which blocks count, then work through them without a
+        // branch that depends on the data
+        let mut active = [0u16; 512];
+        let mut n = 0;
+        assert!(self.input_dimensions / 4 + 8 <= active.len());
+        for j in (0..self.input_dimensions).step_by(32) {
+            let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
+            // inputs are at most 127, so a block is non-zero iff it's positive as i32
+            let positive = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(positive)) as usize;
+            let found = _mm_add_epi16(_mm_loadu_si128(BLOCK_LISTS[mask].as_ptr() as *const __m128i), _mm_set1_epi16((j / 4) as i16));
+            _mm_storeu_si128(active.as_mut_ptr().add(n) as *mut __m128i, found);
+            n += mask.count_ones() as usize;
+        }
+
+        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
         let ones = _mm256_set1_epi16(1);
+        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
+        let add = |sum: __m256i, x: __m256i, w: __m256i| _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones));
+        #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
+        let add = |sum: __m256i, x: __m256i, w: __m256i| _mm256_dpbusd_epi32(sum, x, w);
+
+        let load = |i: usize| {
+            let block = active[i] as usize;
+            let x = _mm256_set1_epi32(std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32));
+            let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
+            (x, _mm256_load_si256(w as *const __m256i), _mm256_load_si256(w.add(32) as *const __m256i))
+        };
         let mut lo = _mm256_loadu_si256(self.biases.as_ptr() as *const __m256i);
         let mut hi = _mm256_loadu_si256(self.biases.as_ptr().add(8) as *const __m256i);
         // a second set of sums keeps two blocks in flight at once
         let mut lo2 = _mm256_setzero_si256();
         let mut hi2 = _mm256_setzero_si256();
-        for j in (0..self.input_dimensions).step_by(32) {
-            let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
-            // inputs are at most 127, so a block is non-zero iff it's positive as i32
-            let positive = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
-            let mut mask = _mm256_movemask_ps(_mm256_castsi256_ps(positive)) as u32;
-            while mask != 0 {
-                let block = j / 4 + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let four = std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32);
-                let x = _mm256_set1_epi32(four);
-                let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
-                let w_lo = _mm256_loadu_si256(w as *const __m256i);
-                let w_hi = _mm256_loadu_si256(w.add(32) as *const __m256i);
-                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_lo), ones));
-                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_hi), ones));
-                if mask == 0 {
-                    break;
-                }
-                let block = j / 4 + mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let four = std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32);
-                let x = _mm256_set1_epi32(four);
-                let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
-                let w_lo = _mm256_loadu_si256(w as *const __m256i);
-                let w_hi = _mm256_loadu_si256(w.add(32) as *const __m256i);
-                lo2 = _mm256_add_epi32(lo2, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_lo), ones));
-                hi2 = _mm256_add_epi32(hi2, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w_hi), ones));
-            }
+        let mut i = 0;
+        while i + 2 <= n {
+            let (x, w_lo, w_hi) = load(i);
+            lo = add(lo, x, w_lo);
+            hi = add(hi, x, w_hi);
+            let (x, w_lo, w_hi) = load(i + 1);
+            lo2 = add(lo2, x, w_lo);
+            hi2 = add(hi2, x, w_hi);
+            i += 2;
+        }
+        if i < n {
+            let (x, w_lo, w_hi) = load(i);
+            lo = add(lo, x, w_lo);
+            hi = add(hi, x, w_hi);
         }
         _mm256_storeu_si256(output.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(lo, lo2));
         _mm256_storeu_si256(output.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(hi, hi2));

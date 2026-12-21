@@ -453,15 +453,15 @@ pub(crate) fn negamax(
         let is_capture = m.flag().is_capture();
         let is_quiet = !is_capture && !m.flag().is_promotion();
         let checks = gives_check(pos, m, &check_ctx);
+        if skip_quiets && is_quiet && !checks {
+            continue;
+        }
         let history = if is_quiet { state.local.history.quiet(pos, m, prev, threats) } else { state.local.history.capture(pos, m) };
 
         // Shallow pruning, once we have at least one non-losing line
         if !root && best > -MATE_BOUND && pos.non_pawn_king_material(pos.side_to_move) {
             let lmr_depth = (depth - lmr(depth, move_count + 1)).max(0);
             if is_quiet && !checks {
-                if skip_quiets {
-                    continue;
-                }
                 // Late move pruning
                 if move_count >= (LMP_BASE.get() + depth * depth) / (2 - improving as i32) {
                     skip_quiets = true;

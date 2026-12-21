@@ -1,6 +1,7 @@
 // Ported from Stockfish sf_16 (68e1e9b3811e16cad014b590d7443b9063b3eb52),
 // see Stockfish/src/nnue/nnue_feature_transformer.h
 
+use crate::nnue::aligned::Aligned;
 use crate::nnue::features;
 use crate::nnue::loader::Reader;
 
@@ -21,16 +22,16 @@ pub type PsqtWeightType = i32;
 
 pub struct FeatureTransformer {
     pub biases: Vec<BiasType>,           // [HALF_DIMENSIONS]
-    pub weights: Vec<WeightType>,        // [HALF_DIMENSIONS * INPUT_DIMENSIONS]
-    pub psqt_weights: Vec<PsqtWeightType>, // [INPUT_DIMENSIONS * PSQT_BUCKETS]
+    pub weights: Aligned<WeightType>,        // [HALF_DIMENSIONS * INPUT_DIMENSIONS]
+    pub psqt_weights: Aligned<PsqtWeightType>, // [INPUT_DIMENSIONS * PSQT_BUCKETS]
 }
 
 impl FeatureTransformer {
     pub fn new_zeroed() -> Self {
         FeatureTransformer {
             biases: vec![0; HALF_DIMENSIONS],
-            weights: vec![0; HALF_DIMENSIONS * INPUT_DIMENSIONS],
-            psqt_weights: vec![0; INPUT_DIMENSIONS * PSQT_BUCKETS],
+            weights: Aligned::zeroed(HALF_DIMENSIONS * INPUT_DIMENSIONS),
+            psqt_weights: Aligned::zeroed(INPUT_DIMENSIONS * PSQT_BUCKETS),
         }
     }
 

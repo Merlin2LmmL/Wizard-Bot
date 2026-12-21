@@ -29,6 +29,7 @@ use crate::nnue::features;
 use crate::nnue::transformer::{FeatureTransformer, HALF_DIMENSIONS, PSQT_BUCKETS};
 use crate::nnue::position::{Color, Position};
 
+#[repr(C, align(64))]
 #[derive(Clone)]
 pub struct Accumulator {
     pub accumulation: [i16; HALF_DIMENSIONS],
