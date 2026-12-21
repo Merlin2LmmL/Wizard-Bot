@@ -258,7 +258,7 @@ pub(crate) fn negamax(
                 + RFPF_ALL.get() * !cut_node as i32
                 + correction.abs() * CORR_PRUNE.get() / 32;
             let lead = estimate - beta - margin;
-            if lead >= 0 && (lead >= RFPF_THREAT.get() || !piece_under_threat(pos)) {
+            if lead >= 0 && (lead >= RFPF_THREAT.get() || !piece_under_threat(pos, pos.side_to_move)) {
                 return (estimate + beta) / 2;
             }
         }
@@ -272,7 +272,19 @@ pub(crate) fn negamax(
             && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 - unclear + RFP_WORSEN.get() * opp_worsening as i32 >= beta
             && (THREAT_RFP.get() == 0
                 || estimate - RFP_MARGIN.get() * (depth - improving as i32) - THREAT_RFP.get() >= beta
-                || !piece_under_threat(pos))
+                || !piece_under_threat(pos, pos.side_to_move))
+        {
+            return (estimate + beta) / 2;
+        }
+
+        // A piece of theirs that hangs is usually worth more than the eval knows
+        if THEIR_HANG.get() != 0
+            && depth <= S_RFP_DEPTH.get()
+            && beta.abs() < MATE_BOUND
+            && !tt_pv
+            && estimate + THEIR_HANG.get() - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 >= beta
+            && estimate >= beta
+            && piece_under_threat(pos, pos.side_to_move.opponent())
         {
             return (estimate + beta) / 2;
         }
@@ -306,7 +318,7 @@ pub(crate) fn negamax(
                 && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
         };
         if wanted
-            && (THREAT_NMP.get() == 0 || eval >= beta + THREAT_NMP.get() || !piece_under_threat(pos))
+            && (THREAT_NMP.get() == 0 || eval >= beta + THREAT_NMP.get() || !piece_under_threat(pos, pos.side_to_move))
             && !tt_wins_piece
             && beta > -MATE_BOUND
             && ply > 0

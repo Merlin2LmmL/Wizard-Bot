@@ -62,6 +62,8 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    MAIN_W = 16, 0, 64;
+    THEIR_HANG = 0, 0, 300;
     FUT_FLAT = 0, 0, 1;
     FUTF_BASE = 130, 0, 300;
     FUTF_MUL = 12, 0, 80;

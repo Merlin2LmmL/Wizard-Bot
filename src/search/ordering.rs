@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, MAIN_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
 use super::thread_state::Frame;
 use std::mem::MaybeUninit;
 use crate::position::*;
@@ -163,7 +163,7 @@ impl History {
     /// opponent attacks (0 when the threat-aware history is off).
     #[inline]
     pub(crate) fn quiet(&self, pos: &Position, m: Move, prev: PrevMoves, threats: Bitboard) -> i32 {
-        let mut score = self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize] as i32;
+        let mut score = self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize] as i32 * MAIN_W.get() / 16;
         let pt = piece_to(pos, m);
         let weights = [CONT1_W.get(), CONT2_W.get(), CONT4_W.get(), CONT3_W.get(), CONT6_W.get()];
         for (i, p) in prev.into_iter().enumerate() {
@@ -304,7 +304,10 @@ fn attacks_from(mut pieces: Bitboard, attacks: impl Fn(u8) -> Bitboard) -> Bitbo
 /// Squares the opponent attacks with pawns, with pawns or minors, and with
 /// anything up to a rook.
 fn enemy_threats(pos: &Position) -> [Bitboard; 3] {
-    let them = pos.side_to_move.opponent();
+    threats_by(pos, pos.side_to_move.opponent())
+}
+
+fn threats_by(pos: &Position, them: Color) -> [Bitboard; 3] {
     let p = &pos.pieces[them.idx()];
     let occ = pos.occ_all;
     let pawns = attacks_from(p[PieceType::Pawn as usize], |s| pawn_attacks(them == Color::White, s));
@@ -315,10 +318,10 @@ fn enemy_threats(pos: &Position) -> [Bitboard; 3] {
     [pawns, minors, rooks]
 }
 
-/// Is one of our pieces attacked by something cheaper?
-pub(crate) fn piece_under_threat(pos: &Position) -> bool {
-    let [pawns, minors, rooks] = enemy_threats(pos);
-    let p = &pos.pieces[pos.side_to_move.idx()];
+/// Is one of `color`'s pieces attacked by something cheaper?
+pub(crate) fn piece_under_threat(pos: &Position, color: Color) -> bool {
+    let [pawns, minors, rooks] = threats_by(pos, color.opponent());
+    let p = &pos.pieces[color.idx()];
     (p[PieceType::Knight as usize] | p[PieceType::Bishop as usize]) & pawns != 0
         || p[PieceType::Rook as usize] & minors != 0
         || p[PieceType::Queen as usize] & rooks != 0
