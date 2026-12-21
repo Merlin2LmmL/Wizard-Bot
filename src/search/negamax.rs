@@ -206,6 +206,15 @@ pub(crate) fn negamax(
         }
     }
 
+    // a quiet move that made the eval swing earns or loses history for it
+    if S19_EVALDIFF.get() != 0 && !in_check && !singular_search && ply >= 1 {
+        let before = state.local.stack[ply - 1];
+        if !before.last_move.is_null() && before.static_eval != NO_EVAL {
+            let diff = (-(before.static_eval + eval)).clamp(-91, 93) + 29;
+            state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, diff * S19_EVALDIFF.get() / 2);
+        }
+    }
+
     if !is_pv && !in_check && !singular_search {
         // The TT score is a better estimate than the static eval when its
         // bound points the right way.
@@ -221,8 +230,26 @@ pub(crate) fn negamax(
             }
         }
 
+        // Reverse futility pruning, Stockfish 19's margin
+        if S19_RFP.get() != 0
+            && depth < 19
+            && !tt_pv
+            && (tt_move == 0 || tt_capture)
+            && beta.abs() < MATE_BOUND
+            && estimate >= beta
+            && estimate < MATE_BOUND
+        {
+            let mult = (22 + 2 * depth).min(41) - 10 * tt.is_none() as i32;
+            let margin = mult * depth - (2789 * improving as i32 + 335 * opp_worsening as i32) * mult / 1024
+                + correction.abs() * CORR_PRUNE.get() / 32;
+            if estimate - margin >= beta {
+                return (661 * beta + 363 * estimate) / 1024;
+            }
+        }
+
         // Reverse futility pruning
-        if depth <= S_RFP_DEPTH.get()
+        if S19_RFP.get() == 0
+            && depth <= S_RFP_DEPTH.get()
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
             && estimate - RFP_MARGIN.get() * (depth - improving as i32) - correction.abs() * CORR_PRUNE.get() / 32 + RFP_WORSEN.get() * opp_worsening as i32 >= beta
@@ -231,7 +258,10 @@ pub(crate) fn negamax(
         }
 
         // Razoring
-        if depth <= 3 && estimate + RAZOR_MARGIN.get() * depth < alpha {
+        if S19_RAZOR.get() != 0 && estimate < alpha - RAZOR_MARGIN.get() * depth * depth {
+            return quiescence(pos, state, alpha, beta, ply);
+        }
+        if S19_RAZOR.get() == 0 && depth <= 3 && estimate + RAZOR_MARGIN.get() * depth < alpha {
             let score = quiescence(pos, state, alpha, alpha + 1, ply);
             if score <= alpha {
                 return score;
@@ -246,18 +276,28 @@ pub(crate) fn negamax(
             && pos.piece_at(Move(tt_move as u32).to_sq()).map_or(false, |(_, p)| piece_value(p) >= piece_value(PieceType::Knight));
 
         // Null move pruning
-        if depth >= 3
+        let sf19 = S19_NMP.get() != 0;
+        let wanted = if sf19 {
+            cut_node && eval >= beta - 6 * depth - 23 * improving as i32 + 175
+        } else {
+            depth >= 3
+                && (cut_node || NMP_CUT.get() == 0)
+                && estimate >= beta
+                && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
+        };
+        if wanted
             && !tt_wins_piece
-            && (cut_node || NMP_CUT.get() == 0)
-            && estimate >= beta
-            && eval >= beta - NMP_MARGIN_MUL.get() * depth + NMP_MARGIN_BASE.get()
             && beta > -MATE_BOUND
             && ply > 0
             && ply >= state.local.nmp_min_ply
             && state.local.stack[ply - 1].piece_to.is_some()
             && pos.non_pawn_king_material(pos.side_to_move)
         {
-            let r = NMP_BASE.get() + depth / NMP_DEPTH_DIV.get() + ((estimate - beta) / NMP_EVAL_DIV.get()).min(3);
+            let r = if sf19 {
+                7 + depth / 3 + ((eval - beta) / 123).max(0)
+            } else {
+                NMP_BASE.get() + depth / NMP_DEPTH_DIV.get() + ((estimate - beta) / NMP_EVAL_DIV.get()).min(3)
+            };
             state.local.stack[ply].piece_to = None;
             state.local.stack[ply].last_move = Move::NULL;
             state.push_rep(pos.zobrist_key);
@@ -309,7 +349,7 @@ pub(crate) fn negamax(
         && !singular_search
         && depth >= S_PROBCUT_DEPTH.get()
         && beta.abs() < MATE_BOUND
-        && !tt.map_or(false, |e| e.depth >= depth - 3 && tt_score < probcut_beta)
+        && !tt.map_or(false, |e| (S19_PROBCUT.get() != 0 || e.depth >= depth - 3) && tt_score < probcut_beta)
     {
         let mut noisy = MoveList::new();
         generate_legal_captures(pos, &mut noisy);
@@ -329,6 +369,7 @@ pub(crate) fn negamax(
                 order_len += 1;
             }
         }
+        let probcut_depth = if S19_PROBCUT.get() != 0 { depth - if improving { 5 } else { 3 } } else { depth - 4 };
         for &m in &order[..order_len] {
             if !see_ge(pos, m, probcut_beta - eval) {
                 continue;
@@ -338,8 +379,8 @@ pub(crate) fn negamax(
             state.push_rep(pos.zobrist_key);
             pos.make_move(m);
             let mut score = -quiescence(pos, state, -probcut_beta, -probcut_beta + 1, ply + 1);
-            if score >= probcut_beta {
-                score = -negamax(pos, state, depth - 4, -probcut_beta, -probcut_beta + 1, ply + 1, !cut_node, Move::NULL);
+            if score >= probcut_beta && probcut_depth > 0 {
+                score = -negamax(pos, state, probcut_depth, -probcut_beta, -probcut_beta + 1, ply + 1, !cut_node, Move::NULL);
             }
             pos.unmake_move(m);
             state.pop_rep();
@@ -347,14 +388,18 @@ pub(crate) fn negamax(
                 return 0;
             }
             if score >= probcut_beta {
-                state.shared.store(pos.zobrist_key, depth - 3, score_to_tt(score, ply as i32), raw_eval, Bound::Lower, m.0 as u16, tt_pv);
+                state.shared.store(pos.zobrist_key, probcut_depth + 1, score_to_tt(score, ply as i32), raw_eval, Bound::Lower, m.0 as u16, tt_pv);
                 return score - (probcut_beta - beta);
             }
         }
     }
 
     // Internal iterative reduction
-    if S_IIR.get() != 0 {
+    // Stockfish 19: one ply off PV and cut nodes that have no move to try first
+    if S_IIR.get() == 2 && (is_pv || cut_node) && depth >= 6 && tt_move == 0 && !singular_search {
+        depth -= 1;
+    }
+    if S_IIR.get() == 1 {
         if tt_move == 0 && !singular_search {
             if is_pv && !root {
                 depth -= 2;

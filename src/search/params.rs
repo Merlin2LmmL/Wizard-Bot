@@ -23,7 +23,7 @@ macro_rules! params {
 
 params! {
     CUT_FIX = 1, 0, 1;
-    S_IIR = 0, 0, 1;
+    S_IIR = 0, 0, 2;
     S_CHECK_DEPTH = 0, 0, 20;
     S_NEG2 = 1, 0, 1;
     S_STATS = 1, 0, 1;
@@ -44,6 +44,11 @@ params! {
     S19_TTPRIOR = 0, 0, 4000;
     S19_CHECKEVAL = 0, 0, 1;
     HIND_MIN = 1, 1, 4;
+    S19_RAZOR = 0, 0, 1;
+    S19_RFP = 0, 0, 1;
+    S19_NMP = 0, 0, 1;
+    S19_PROBCUT = 0, 0, 1;
+    S19_EVALDIFF = 0, 0, 64;
     CHECK_EXT = 0, 0, 1;
     FH_BLEND = 0, 0, 1;
     ALPHA_RED = 1, 0, 2;
