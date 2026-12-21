@@ -476,26 +476,44 @@ pub(crate) fn negamax(
                     skip_quiets = true;
                     continue;
                 }
-                // Futility pruning
-                // an eval the correction history had to move a lot is less trustworthy
-                let mut futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
-                if FUT_HIST.get() != 0 && !in_check {
-                    futility += history / FUT_HIST.get();
-                }
-                if !in_check && lmr_depth <= 8 && futility <= alpha {
-                    // what the pruned moves could have reached at best
-                    if FUT_BEST.get() != 0 && futility > best {
-                        best = futility;
+                // Stockfish 19 judges each quiet on its own, with a depth that
+                // already knows the move's history
+                if S19_FUT.get() != 0 {
+                    if history < -HIST_PRUNE.get() * depth {
+                        continue;
                     }
-                    skip_quiets = true;
-                    continue;
-                }
-                // History pruning
-                if lmr_depth <= 4 && history < -HIST_PRUNE.get() * depth {
-                    continue;
-                }
-                if lmr_depth <= 8 && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
-                    continue;
+                    let d = lmr_depth + history / (LMR_HIST_DIV.get() / 3);
+                    let futility = eval + FUT_BASE.get() + FUT_MUL.get() * d + 75 * (eval > alpha) as i32 + correction.abs() * CORR_PRUNE.get() / 32;
+                    if !in_check && d < 12 && futility <= alpha {
+                        best = best.max(futility.min(MATE_BOUND - 1));
+                        continue;
+                    }
+                    let d = d.max(0);
+                    if !see_ge(pos, m, -SEE_QUIET.get() * d * d) {
+                        continue;
+                    }
+                } else {
+                    // Futility pruning
+                    // an eval the correction history had to move a lot is less trustworthy
+                    let mut futility = eval + FUT_BASE.get() + FUT_MUL.get() * lmr_depth + correction.abs() * CORR_PRUNE.get() / 32;
+                    if FUT_HIST.get() != 0 && !in_check {
+                        futility += history / FUT_HIST.get();
+                    }
+                    if !in_check && lmr_depth <= 8 && futility <= alpha {
+                        // what the pruned moves could have reached at best
+                        if FUT_BEST.get() != 0 && futility > best {
+                            best = futility;
+                        }
+                        skip_quiets = true;
+                        continue;
+                    }
+                    // History pruning
+                    if lmr_depth <= 4 && history < -HIST_PRUNE.get() * depth {
+                        continue;
+                    }
+                    if lmr_depth <= 8 && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
+                        continue;
+                    }
                 }
             } else {
                 // Futility pruning for captures: even winning the victim for
@@ -547,6 +565,10 @@ pub(crate) fn negamax(
                 }
                 if score < singular_beta {
                     extension = 1;
+                    // the other moves get the extra ply too
+                    if S19_SINGDEEP.get() != 0 {
+                        depth += 1;
+                    }
                     if !is_pv && score < singular_beta - SING_DOUBLE.get() {
                         extension = 2;
                         if X_SING.get() != 0 && score < singular_beta - SING_TRIPLE.get() {
@@ -589,7 +611,7 @@ pub(crate) fn negamax(
 
         move_count += 1;
         state.local.stack[ply].move_count = move_count;
-        let new_depth = depth - 1 + extension;
+        let mut new_depth = depth - 1 + extension;
         let nodes_before = state.local.nodes;
 
         let moved = piece_to(pos, m);
@@ -666,7 +688,7 @@ pub(crate) fn negamax(
                     if cut_node {
                         f += S_CUT_R.get();
                     }
-                    r = ((r * 256 + f + 128) >> 8).max(0);
+                    r = ((r * 256 + f + 128) >> 8).max(-S19_LMREXT.get());
                 }
                 if S_LMR.get() != 0 {
                     // the parent is far down its list, so this node was unlikely
@@ -676,7 +698,9 @@ pub(crate) fn negamax(
                     r += cut_node as i32;
                     r += (tt_capture && is_quiet) as i32;
                 }
-                r = r.clamp(0, (new_depth - 1).max(0));
+                // good enough moves may also be searched deeper than the first one
+                let floor = if move_count > 3 { 0 } else { -S19_LMREXT.get() };
+                r = r.clamp(floor, (new_depth - 1).max(0));
             }
             state.local.stack[ply].reduction = r;
             let child_cut = if super::params::CUT_FIX.get() != 0 { !cut_node } else { true };
@@ -700,6 +724,10 @@ pub(crate) fn negamax(
             full_window = is_pv && score > alpha && (root || score < beta);
         }
         if full_window {
+            // don't drop the TT move straight into quiescence
+            if S19_PVTT.get() != 0 && m.0 as u16 == tt_move && tt.map_or(false, |e| e.depth > 1) {
+                new_depth = new_depth.max(1);
+            }
             score = -negamax(pos, state, new_depth, -beta, -alpha, ply + 1, false, Move::NULL);
         }
 

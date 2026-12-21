@@ -49,9 +49,13 @@ params! {
     S19_NMP = 0, 0, 1;
     S19_PROBCUT = 0, 0, 1;
     S19_EVALDIFF = 0, 0, 64;
+    S19_FUT = 0, 0, 1;
+    S19_LMREXT = 0, 0, 2;
+    S19_SINGDEEP = 0, 0, 1;
+    S19_PVTT = 0, 0, 1;
     CHECK_EXT = 0, 0, 1;
     FH_BLEND = 0, 0, 1;
-    ALPHA_RED = 1, 0, 2;
+    ALPHA_RED = 1, 0, 3;
     TM_MOVES = 20, 8, 50;
     TM_SOFT = 120, 25, 160;
     TM_HARD = 300, 150, 600;
