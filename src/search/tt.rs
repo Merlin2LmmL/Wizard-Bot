@@ -145,6 +145,21 @@ impl TranspositionTable {
         }
         None
     }
+    /// Takes a ply off an entry's depth.
+    pub(crate) fn penalize(&self, key: u64) {
+        for slot in self.buckets[self.bucket_idx(key)].0.iter() {
+            let d = slot.data.load(Ordering::Relaxed);
+            if d != EMPTY_DATA && slot.check.load(Ordering::Relaxed) ^ d == key {
+                let e = unpack(d);
+                if e.depth > 0 {
+                    let new = pack(e.depth - 1, e.score, e.eval, e.bound, e.best_move, e.pv, e.generation);
+                    slot.data.store(new, Ordering::Relaxed);
+                    slot.check.store(key ^ new, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+    }
     pub(crate) fn store(&self, key: u64, depth: i32, score: i32, eval: i32, bound: Bound, mut best_move: u16, pv: bool) {
         let bucket = &self.buckets[self.bucket_idx(key)].0;
         let gen = self.generation.load(Ordering::Relaxed);

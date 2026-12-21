@@ -1,6 +1,6 @@
-use super::helpers::{draw_score, score_from_tt, score_to_tt};
+use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
 use super::ordering::{piece_to, quiet_threats, MovePicker, PREV_PLIES};
-use super::params::{S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::params::{S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -27,6 +27,12 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
     }
     if ply >= MAX_PLY - 1 {
         return static_eval(pos);
+    }
+    if S19_QSCYCLE.get() != 0 && alpha < 0 && upcoming_repetition(pos, state) {
+        alpha = 0;
+        if alpha >= beta {
+            return alpha;
+        }
     }
 
     let is_pv = beta - alpha > 1;
@@ -128,7 +134,8 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
             }
         } else if searched > 0 && best > -MATE_SCORE + 1000 && !m.flag().is_capture() {
             // one or two quiet ways out of check tell enough
-            if !see_ge(pos, m, 0) || S_EVASIONS.get() != 0 && quiet_evasions > 1 {
+            // 2: no quiet ones at all once a move is known that doesn't get mated
+            if !see_ge(pos, m, 0) || S_EVASIONS.get() == 1 && quiet_evasions > 1 || S_EVASIONS.get() == 2 {
                 continue;
             }
             quiet_evasions += 1;

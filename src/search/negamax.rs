@@ -17,6 +17,19 @@ fn history_bonus(depth: i32) -> i32 {
     (HIST_BONUS_MUL.get() * depth - HIST_BONUS_SUB.get()).min(HIST_BONUS_MAX.get())
 }
 
+/// Whether the entry behind the TT move points to the same side of beta.
+fn tt_move_agrees(pos: &mut Position, state: &mut SearchState, tt_move: u16, fails_high: bool, beta: i32, ply: usize) -> bool {
+    let mut list = MoveList::new();
+    generate_legal_moves(pos, &mut list);
+    let Some(&m) = list.as_slice().iter().find(|m| m.0 as u16 == tt_move) else {
+        return true;
+    };
+    pos.make_move(m);
+    let next = state.shared.probe(pos.zobrist_key);
+    pos.unmake_move(m);
+    next.map_or(true, |n| (-score_from_tt(n.score, ply as i32 + 1) >= beta) == fails_high)
+}
+
 /// Fail-soft principal variation search. `excluded` is the move to skip when
 /// testing whether the TT move is singular, otherwise `Move::NULL`.
 pub(crate) fn negamax(
@@ -85,7 +98,31 @@ pub(crate) fn negamax(
                 Bound::Exact => true,
             },
         };
-        if !is_pv && deep_enough && node_fits && usable && pos.halfmove_clock < 90 {
+        let mut cut = !is_pv && deep_enough && node_fits && usable && pos.halfmove_clock < 90;
+        // deep down, only believe it if the position after the TT move agrees
+        if cut && S19_TTVERIFY.get() != 0 && depth >= 7 && tt_move != 0 && tt_score.abs() < MATE_BOUND {
+            cut = tt_move_agrees(pos, state, tt_move, tt_score >= beta, beta, ply);
+        }
+        // nothing but the wrong kind of bound stood in the way: fade the entry
+        if S19_TTPEN.get() != 0 && !is_pv && !usable && depth > 5 && e.depth > depth - (tt_score <= beta) as i32 && e.bound != Bound::Exact {
+            state.shared.tt.penalize(pos.zobrist_key);
+        }
+        if cut {
+            // the quiet move before this one can't have been much good if it
+            // was tried early and runs into a known refutation
+            if S19_TTPRIOR.get() != 0 && tt_score >= beta && ply >= 1 {
+                let before = state.local.stack[ply - 1];
+                if !before.last_move.is_null() && before.move_count < 5 {
+                    let prev = [
+                        if ply >= 2 { state.local.stack[ply - 2].piece_to } else { None },
+                        if ply >= 3 { state.local.stack[ply - 3].piece_to } else { None },
+                        if ply >= 5 { state.local.stack[ply - 5].piece_to } else { None },
+                    ];
+                    if let Some(pt) = before.piece_to {
+                        state.local.history.update_continuation(prev, pt, -S19_TTPRIOR.get());
+                    }
+                }
+            }
             // a quiet move that was good enough to cut here earns history
             if TT_HIST.get() != 0 && tt_move != 0 && tt_score >= beta {
                 let mv = Move(tt_move as u32);
@@ -124,7 +161,11 @@ pub(crate) fn negamax(
         let corrected = state.local.history.corrected_eval(pos, raw_eval, last_moves);
         (corrected + state.local.optimism(pos), corrected - raw_eval)
     };
-    state.local.stack[ply].static_eval = eval;
+    state.local.stack[ply].static_eval = if in_check && S19_CHECKEVAL.get() != 0 && ply >= 2 {
+        state.local.stack[ply - 2].static_eval
+    } else {
+        eval
+    };
     state.local.stack[ply].tt_pv = tt_pv;
     let threats = quiet_threats(pos);
     state.local.stack[ply].threats = threats;
@@ -151,7 +192,7 @@ pub(crate) fn negamax(
         let parent_r = state.local.stack[ply - 1].reduction;
         if parent_r >= HIND_UP.get() && delta < 0 {
             depth += 1;
-        } else if depth >= 2 && parent_r > 0 && delta > HIND_DOWN.get() {
+        } else if depth >= 2 && parent_r >= HIND_MIN.get() && delta > HIND_DOWN.get() {
             depth -= 1;
         }
     }
