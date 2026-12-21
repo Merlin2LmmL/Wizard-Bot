@@ -600,6 +600,21 @@ impl Position {
         self.undo_stack.push(undo);
     }
 
+    /// Hash key after `m`, apart from castling and en passant changes. Good
+    /// enough to fetch the table entry before the move is made.
+    #[inline]
+    pub fn key_after(&self, m: Move) -> u64 {
+        let us = self.side_to_move;
+        let mut key = self.zobrist_key
+            ^ zobrist::side_key()
+            ^ zobrist::piece_key(us, m.piece(), m.from_sq())
+            ^ zobrist::piece_key(us, m.piece(), m.to_sq());
+        if m.captured() != PieceType::None {
+            key ^= zobrist::piece_key(us.opponent(), m.captured(), m.to_sq());
+        }
+        key
+    }
+
     fn update_castling_rights(&mut self, from: u8, to: u8, piece: PieceType, us: Color) {
         if piece == PieceType::King {
             match us {

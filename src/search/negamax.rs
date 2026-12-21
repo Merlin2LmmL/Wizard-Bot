@@ -605,12 +605,12 @@ pub(crate) fn negamax(
         let mut new_depth = depth - 1 + extension;
         let nodes_before = state.local.nodes;
 
+        state.shared.tt.prefetch(pos.key_after(m));
         let moved = piece_to(pos, m);
         state.local.stack[ply].piece_to = Some(moved);
         state.local.stack[ply].last_move = if is_quiet { m } else { Move::NULL };
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
-        state.shared.tt.prefetch(pos.zobrist_key);
 
         let mut score = 0;
         let mut full_window = is_pv && move_count == 1;

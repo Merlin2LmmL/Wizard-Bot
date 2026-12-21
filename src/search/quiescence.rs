@@ -142,11 +142,11 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
             quiet_evasions += 1;
         }
         searched += 1;
+        state.shared.tt.prefetch(pos.key_after(m));
 
         state.local.stack[ply].piece_to = Some(piece_to(pos, m));
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
-        state.shared.tt.prefetch(pos.zobrist_key);
         let score = -search(pos, state, -beta, -alpha, ply + 1, false);
         pos.unmake_move(m);
         state.pop_rep();
