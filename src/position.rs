@@ -567,9 +567,15 @@ impl Position {
                 self.zobrist_key ^= zobrist::piece_key(us, PieceType::Rook, rook_to);
             }
             MoveFlag::DoublePawnPush => {
-                let epsq = sq((rank_of(from) + rank_of(to)) / 2, file_of(from));
-                self.ep_square = Some(epsq);
-                self.zobrist_key ^= zobrist::ep_file_key(file_of(epsq));
+                // only if a pawn stands ready to take it, or the same position
+                // gets two different keys and misses in the hash table
+                let enemy = self.pieces[them.idx()][PieceType::Pawn as usize];
+                let beside = |file: u8| enemy >> sq(rank_of(to), file) & 1 != 0;
+                if (file_of(to) > 0 && beside(file_of(to) - 1)) || (file_of(to) < 7 && beside(file_of(to) + 1)) {
+                    let epsq = sq((rank_of(from) + rank_of(to)) / 2, file_of(from));
+                    self.ep_square = Some(epsq);
+                    self.zobrist_key ^= zobrist::ep_file_key(file_of(epsq));
+                }
             }
             _ => {}
         }
