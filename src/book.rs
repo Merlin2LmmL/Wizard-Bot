@@ -37,74 +37,11 @@ pub fn should_probe_book(pos: &Position) -> bool {
     pos.ply() < 16
 }
 
-/// Score of `pos` for the side to move from a short search.
-fn quick_score(pos: &Position) -> i32 {
-    let mut temp_pos = pos.clone();
-    let mut temp_state = crate::search::SearchState::new();
-    let limits = crate::search::SearchLimits {
-        max_depth: 11,
-        deadline_ms: crate::search::now_ms() + 90.0,
-    };
-    let mut score = 0;
-    let token = crate::search::GO_TOKEN.load(std::sync::atomic::Ordering::SeqCst);
-    crate::search::iterative_deepening(&mut temp_pos, &mut temp_state, limits, token, |line: &str| {
-        let mut words = line.split_whitespace();
-        while let Some(word) = words.next() {
-            if word == "score" {
-                let kind = words.next();
-                let value = words.next().and_then(|v| v.parse::<i32>().ok());
-                match (kind, value) {
-                    (Some("cp"), Some(v)) => score = v,
-                    (Some("mate"), Some(v)) => score = if v > 0 { 30000 - v } else { -30000 - v },
-                    _ => {}
-                }
-                break;
-            }
-        }
-    });
-    score
-}
-
-/// Book moves are named lines of every quality, gambits and dubious sidelines
-/// included. Keep only the ones a short search rates close to the best reply.
-fn vet_candidates<'a>(pos: &Position, candidates: &[(&'a str, u32)]) -> Vec<(&'a str, u32)> {
-    const MAX_LOSS_CP: i32 = 25;
-    let mut list = crate::position::MoveList::new();
-    crate::movegen::generate_legal_moves(pos, &mut list);
-
-    // Try the most played replies only, to keep the time spent per move small.
-    let mut by_weight: Vec<&(&str, u32)> = candidates.iter().collect();
-    by_weight.sort_by(|x, y| y.1.cmp(&x.1));
-    let mut scored: Vec<((&str, u32), i32)> = Vec::new();
-    for &&(uci, w) in by_weight.iter().take(4) {
-        let Some(&m) = list.as_slice().iter().find(|m| m.to_uci() == uci) else {
-            continue;
-        };
-        let mut next = pos.clone();
-        next.make_move(m);
-        scored.push(((uci, w), -quick_score(&next)));
-    }
-    let Some(best) = scored.iter().map(|s| s.1).max() else {
-        return Vec::new();
-    };
-    // Also compare against what the engine would play without the book, so a
-    // book that only offers bad moves is skipped altogether.
-    let free = quick_score(pos);
-    let floor = best.max(free) - MAX_LOSS_CP;
-    scored.into_iter().filter(|s| s.1 >= floor).map(|s| s.0).collect()
-}
-
 pub fn probe_book(pos: &Position, rng: &mut BookRng) -> Option<String> {
     let key = pos.book_key();
-    let all = OPENING_BOOK.get(key.as_str())?;
-    if all.is_empty() {
-        return None;
-    }
-    let vetted = vet_candidates(pos, all);
-    let candidates = &vetted[..];
-
-    // Single-candidate (or multi-candidate shallow-eval fallback):
-    // existing weight-based RNG with 8% floor + fix B position-derived seed.
+    // tools/bookcheck.py has already thrown out every move that loses ground,
+    // so any of them will do: pick by weight, leaving out the rarest ones.
+    let candidates = OPENING_BOOK.get(key.as_str()).copied()?;
     let max_weight = candidates.iter().map(|(_, w)| *w).max().unwrap_or(0);
     if max_weight == 0 {
         return None;
@@ -152,17 +89,33 @@ pub fn book_moves(pos: &Position) -> &'static [(&'static str, u32)] {
     OPENING_BOOK.get(key.as_str()).copied().unwrap_or(&[])
 }
 
-/// Public helper for recursive book filter in search: returns the list of
-/// candidate UCI strings for the current position, or empty if out of range / no entry.
-pub fn get_book_candidates(pos: &Position) -> Vec<&'static str> {
-    if !should_probe_book(pos) {
-        return vec![];
-    }
-    let key = pos.book_key();
-    if let Some(slice) = OPENING_BOOK.get(key.as_str()) {
-        if !slice.is_empty() {
-            return slice.iter().map(|(u, _w)| *u).collect();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_knows_the_position_after_a_double_push() {
+        for (moves, expected) in [("e2e4", true), ("d2d4 d7d5", true), ("e2e4 e7e5 g1f3", true)] {
+            let mut pos = Position::startpos();
+            for uci in moves.split(' ') {
+                let mut list = crate::position::MoveList::new();
+                crate::movegen::generate_legal_moves(&pos, &mut list);
+                let m = *list.as_slice().iter().find(|m| m.to_uci() == uci).unwrap();
+                pos.make_move(m);
+            }
+            assert_eq!(!book_moves(&pos).is_empty(), expected, "after {moves}");
         }
     }
-    vec![]
+
+    #[test]
+    fn book_moves_are_legal() {
+        for (key, moves) in OPENING_BOOK.entries() {
+            let pos = Position::from_fen(&format!("{key} 0 1")).unwrap();
+            let mut list = crate::position::MoveList::new();
+            crate::movegen::generate_legal_moves(&pos, &mut list);
+            for (uci, _) in moves.iter() {
+                assert!(list.as_slice().iter().any(|m| m.to_uci() == *uci), "{uci} in {key}");
+            }
+        }
+    }
 }

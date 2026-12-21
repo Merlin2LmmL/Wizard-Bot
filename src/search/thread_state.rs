@@ -165,6 +165,9 @@ impl SearchState {
         if self.local.nodes % 1024 != 0 || self.local.root_depth <= 1 {
             return false;
         }
+        if self.local.helper {
+            self.shared.nodes_aggregate.fetch_add(1024, Ordering::Relaxed);
+        }
         if STOP_FLAG.load(Ordering::Relaxed)
             || self.local.go_token != GO_TOKEN.load(Ordering::Relaxed)
             || (self.local.helper && HELPER_STOP.load(Ordering::Relaxed))

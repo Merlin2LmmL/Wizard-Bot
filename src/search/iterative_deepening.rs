@@ -13,19 +13,10 @@ pub struct RootResult {
     pub score: i32,
 }
 
-/// Legal moves at the root, restricted to book moves when the position has any.
 fn root_moves(pos: &Position) -> Vec<Move> {
     let mut list = MoveList::new();
     generate_legal_moves(pos, &mut list);
-    let moves = list.as_slice().to_vec();
-    let book = crate::book::get_book_candidates(pos);
-    if !book.is_empty() {
-        let filtered: Vec<Move> = moves.iter().copied().filter(|m| book.contains(&m.to_uci().as_str())).collect();
-        if !filtered.is_empty() {
-            return filtered;
-        }
-    }
-    moves
+    list.as_slice().to_vec()
 }
 
 pub fn iterative_deepening<F: FnMut(&str)>(
@@ -74,7 +65,6 @@ pub fn iterative_deepening<F: FnMut(&str)>(
                 let max_depth = limits.max_depth;
                 running.push(scope.spawn(move || {
                     deepen(&mut helper_pos, &mut helper, max_depth, i + 1, |_| {});
-                    helper.shared.nodes_aggregate.fetch_add(helper.local.nodes, Ordering::Relaxed);
                     helper.local
                 }));
             }

@@ -372,7 +372,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
     HARD_DEADLINE_BITS.store(deadline_ms.to_bits(), Ordering::SeqCst);
 
     // Opening book: bypass search entirely.
-    if book::should_probe_book(&state.pos) {
+    if !infinite && !ponder && book::should_probe_book(&state.pos) {
         if let Some(uci) = book::probe_book(&state.pos, &mut state.book_rng) {
             send("info string book move");
             send(&format!("bestmove {}", uci));
