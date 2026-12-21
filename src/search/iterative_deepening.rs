@@ -1,5 +1,5 @@
 use super::negamax::negamax;
-use super::thread_state::{SearchLimits, SearchState};
+use super::thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
 use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_DEPTH, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
@@ -46,15 +46,11 @@ pub fn iterative_deepening<F: FnMut(&str)>(
     local.stopped = false;
     local.nodes = 0;
     local.root_moves = moves;
-    local.history.clear_low_ply();
     // Keys of earlier game positions, for repetition detection.
     local.rep_stack.clear();
     local.rep_stack.extend(pos.undo_stack.iter().map(|u| u.prev_zobrist));
     local.rep_root = local.rep_stack.len();
-    for frame in local.stack.iter_mut() {
-        frame.killers = [Move::NULL; 2];
-        frame.piece_to = None;
-    }
+    local.clear_line();
     state.shared.nodes_aggregate.store(0, Ordering::Relaxed);
 
     #[cfg(all(feature = "parallel-search", not(target_arch = "wasm32")))]
@@ -66,24 +62,25 @@ pub fn iterative_deepening<F: FnMut(&str)>(
             n => n,
         };
         let helpers = threads - 1;
+        let mut locals = std::mem::take(&mut state.helpers);
+        locals.resize_with(helpers, ThreadLocalSearch::new);
         return std::thread::scope(|scope| {
-            for idx in 1..=helpers {
-                let mut helper = SearchState { shared: state.shared.clone(), local: super::ThreadLocalSearch::new() };
-                helper.local.helper = true;
-                helper.local.go_token = go_token;
-                helper.local.deadline_ms = limits.deadline_ms;
-                helper.local.root_moves = state.local.root_moves.clone();
-                helper.local.rep_stack = state.local.rep_stack.clone();
-                helper.local.rep_root = state.local.rep_root;
+            let mut running = Vec::with_capacity(helpers);
+            for (i, mut local) in locals.into_iter().enumerate() {
+                local.helper = true;
+                local.start(&state.local);
+                let mut helper = SearchState { shared: state.shared.clone(), local, helpers: Vec::new() };
                 let mut helper_pos = pos.clone();
                 let max_depth = limits.max_depth;
-                scope.spawn(move || {
-                    deepen(&mut helper_pos, &mut helper, max_depth, idx, |_| {});
+                running.push(scope.spawn(move || {
+                    deepen(&mut helper_pos, &mut helper, max_depth, i + 1, |_| {});
                     helper.shared.nodes_aggregate.fetch_add(helper.local.nodes, Ordering::Relaxed);
-                });
+                    helper.local
+                }));
             }
             let best = deepen(pos, state, limits.max_depth, 0, send);
             HELPER_STOP.store(true, Ordering::SeqCst);
+            state.helpers = running.into_iter().filter_map(|h| h.join().ok()).collect();
             best
         });
     }

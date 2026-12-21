@@ -90,6 +90,27 @@ impl ThreadLocalSearch {
         }
     }
 
+    /// Forgets what belonged to the last search only.
+    pub(crate) fn clear_line(&mut self) {
+        self.history.clear_low_ply();
+        for frame in self.stack.iter_mut() {
+            frame.killers = [Move::NULL; 2];
+            frame.piece_to = None;
+        }
+    }
+
+    /// Sets a helper thread up for the search the main thread is about to do.
+    pub(crate) fn start(&mut self, main: &ThreadLocalSearch) {
+        self.go_token = main.go_token;
+        self.deadline_ms = main.deadline_ms;
+        self.stopped = false;
+        self.nodes = 0;
+        self.root_moves.clone_from(&main.root_moves);
+        self.rep_stack.clone_from(&main.rep_stack);
+        self.rep_root = main.rep_root;
+        self.clear_line();
+    }
+
     /// The root side's optimism as seen by the side to move in `pos`, larger
     /// with more material on the board.
     pub(crate) fn optimism(&self, pos: &Position) -> i32 {
@@ -114,6 +135,8 @@ impl ThreadLocalSearch {
 pub struct SearchState {
     pub shared: SharedSearch,
     pub local: ThreadLocalSearch,
+    /// What the helper threads learned in the last search.
+    pub helpers: Vec<ThreadLocalSearch>,
 }
 
 impl SearchState {
@@ -121,6 +144,7 @@ impl SearchState {
         SearchState {
             shared: SharedSearch::new(super::HASH_MB.load(Ordering::Relaxed)),
             local: ThreadLocalSearch::new(),
+            helpers: Vec::new(),
         }
     }
 
