@@ -178,8 +178,8 @@ params! {
     PROBCUT_ON = 1, 0, 1;
     PROBCUT_MARGIN = 190, 100, 350;
     DEEPER_BASE = 38, 10, 120;
-    CORR_PAWN_DIV = 20, 8, 48;
-    CORR_PIECE_DIV = 21, 8, 64;
+    CORR_PAWN_DIV = 20, 2, 48;
+    CORR_PIECE_DIV = 21, 2, 64;
     X_LMR = 1, 0, 1;
     X_HIND = 1, 0, 1;
     X_SING = 1, 0, 1;
