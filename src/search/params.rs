@@ -62,6 +62,12 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    RFP_FLAT = 0, 0, 1;
+    RFPF_BASE = 60, 0, 200;
+    RFPF_MUL = 12, 0, 60;
+    RFPF_IMPR = 25, 0, 100;
+    RFPF_THREAT = 15, 0, 100;
+    RFPF_ALL = 25, 0, 100;
     LM = 0, 0, 1;
     LM_SLOPE = 150, 0, 500;
     LM_OFFSET = 0, -400, 600;

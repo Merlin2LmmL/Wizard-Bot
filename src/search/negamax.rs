@@ -246,8 +246,26 @@ pub(crate) fn negamax(
             }
         }
 
+        // Reverse futility pruning. How often a lead over beta slips away hardly
+        // depends on the depth, so the margin grows only slowly with it.
+        if RFP_FLAT.get() != 0
+            && depth <= S_RFP_DEPTH.get()
+            && beta.abs() < MATE_BOUND
+            && estimate < MATE_BOUND
+            && !tt_pv
+        {
+            let margin = RFPF_BASE.get() + RFPF_MUL.get() * depth - RFPF_IMPR.get() * improving as i32
+                + RFPF_ALL.get() * !cut_node as i32
+                + correction.abs() * CORR_PRUNE.get() / 32;
+            let lead = estimate - beta - margin;
+            if lead >= 0 && (lead >= RFPF_THREAT.get() || !piece_under_threat(pos)) {
+                return (estimate + beta) / 2;
+            }
+        }
+
         // Reverse futility pruning
         if S19_RFP.get() == 0
+            && RFP_FLAT.get() == 0
             && depth <= S_RFP_DEPTH.get()
             && beta.abs() < MATE_BOUND
             && !(tt_pv && TTPV_RFP.get() != 0)
