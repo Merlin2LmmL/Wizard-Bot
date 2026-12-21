@@ -6,6 +6,7 @@ pub mod eval;
 #[cfg(target_os = "none")]
 mod ffi;
 pub mod movegen;
+pub mod params;
 #[cfg(not(feature = "nnue"))]
 mod pst;
 pub mod search;

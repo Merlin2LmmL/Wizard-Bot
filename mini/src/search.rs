@@ -3,6 +3,7 @@
 
 use crate::board::*;
 use crate::movegen::{attacked, gave_check, left_in_check, pseudo_moves};
+use crate::params::*;
 
 const MAX_PLY: usize = 32;
 const MOVE_STACK: usize = 1024;
@@ -10,6 +11,12 @@ const MAX_KEYS: usize = 128 + MAX_PLY;
 const MATE: i32 = 30_000;
 const MATE_BOUND: i32 = MATE - 100;
 const VALUE: [i32; 7] = [0, 100, 320, 330, 500, 950, 10_000];
+
+/// 16 * ln(n)
+const LN: [u8; 64] = [
+    0, 0, 11, 18, 22, 26, 29, 31, 33, 35, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 49, 50, 51, 52, 52, 53, 53, 54, 54, 55,
+    55, 56, 56, 57, 57, 58, 58, 59, 59, 59, 60, 60, 61, 61, 61, 62, 62, 62, 63, 63, 63, 64, 64, 64, 64, 65, 65, 65, 66, 66, 66, 66,
+];
 
 const EXACT: u8 = 0;
 const LOWER: u8 = 1;
@@ -80,6 +87,7 @@ struct State {
     top: usize,
     killers: [[Move; 2]; MAX_PLY],
     history: [[i16; 64]; 12],
+    evals: [i16; MAX_PLY],
     limits: Limits,
     start: u32,
     nodes: u32,
@@ -197,7 +205,27 @@ impl<'a> Searcher<'a> {
 
         let in_check = self.board.in_check();
         for depth in 1..MAX_PLY as i32 {
-            let score = self.search(-MATE, MATE, depth, 0, false, in_check);
+            // start with a narrow window around the last score
+            let (mut alpha, mut beta, mut width) = (-MATE, MATE, ASP.get());
+            if depth >= 4 {
+                alpha = (out.score - width).max(-MATE);
+                beta = (out.score + width).min(MATE);
+            }
+            let score = loop {
+                let score = self.search(alpha, beta, depth, 0, false, in_check);
+                if self.s.stop || (score > alpha && score < beta) || width > 1000 {
+                    break score;
+                }
+                width *= 3;
+                if score <= alpha {
+                    alpha = (score - width).max(-MATE);
+                } else {
+                    beta = (score + width).min(MATE);
+                }
+                if width > 1000 {
+                    (alpha, beta) = (-MATE, MATE);
+                }
+            };
             // an interrupted iteration still counts if it finished a move
             if self.s.best != Move::NONE {
                 out.best = self.s.best;
@@ -225,7 +253,13 @@ impl<'a> Searcher<'a> {
             let score = if m == tt_move {
                 30_000
             } else if victim != EMPTY || m.flag() == EN_PASSANT {
-                20_000 + victim.max(PAWN) as i16 * 100 - (piece & 7) as i16
+                let order = victim.max(PAWN) as i16 * 100 - (piece & 7) as i16;
+                let loses = VALUE[(piece & 7) as usize] > VALUE[victim.max(PAWN) as usize] + 50 && attacked(self.board, m.to(), self.board.side ^ 1);
+                if loses && BAD_CAP.get() != 0 {
+                    order - 20_000
+                } else {
+                    20_000 + order
+                }
             } else if m.promotion() == QUEEN {
                 19_000
             } else if m == self.s.killers[ply][0] {
@@ -260,7 +294,7 @@ impl<'a> Searcher<'a> {
             depth += 1;
         }
         if depth <= 0 || ply >= MAX_PLY - 1 {
-            return self.quiesce(alpha, beta, ply, in_check);
+            return self.quiesce(alpha, beta, ply, in_check, 0);
         }
         self.count_node();
         if self.s.stop {
@@ -282,15 +316,29 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        // nothing to try first: a shallower search will find something
+        if depth >= IIR_DEPTH.get() && tt_move == Move::NONE {
+            depth -= 1;
+        }
+
         let eval = if in_check { -MATE } else { self.evaluate() };
+        self.s.evals[ply] = eval as i16;
+        let improving = !in_check && ply >= 2 && eval > self.s.evals[ply - 2] as i32;
         if !pv && !in_check && beta.abs() < MATE_BOUND {
-            if depth <= 3 && eval - 120 * depth >= beta {
+            if depth <= RFP_DEPTH.get() && eval - RFP_MUL.get() * depth + RFP_IMPR.get() * improving as i32 >= beta {
                 return eval;
             }
-            if allow_null && depth >= 3 && eval >= beta && self.board.pieces[self.board.side as usize] > 0 {
+            if depth <= 3 && eval + RAZOR.get() * depth <= alpha {
+                let score = self.quiesce(alpha, beta, ply, false, 0);
+                if score <= alpha {
+                    return score;
+                }
+            }
+            if allow_null && depth >= 2 && eval >= beta && self.board.pieces[self.board.side as usize] > 0 {
                 let u = self.board.make_null();
                 self.push_key(0);
-                let score = -self.search(-beta, -beta + 1, depth - 3 - depth / 4, ply + 1, false, false);
+                let less = NMP_BASE.get() + depth / NMP_DIV.get() + ((eval - beta) / NMP_EVAL.get()).min(3);
+                let score = -self.search(-beta, -beta + 1, depth - less, ply + 1, false, false);
                 self.s.n_keys -= 1;
                 self.board.unmake_null(u);
                 if self.s.stop {
@@ -325,8 +373,9 @@ impl<'a> Searcher<'a> {
             legal += 1;
             let checks = gave_check(self.board, m);
             if quiet && !in_check && !checks && !pv && best > -MATE_BOUND {
-                let late = depth <= 3 && legal > 4 + 2 * depth * depth;
-                let futile = depth <= 2 && eval + 150 * depth <= alpha;
+                let late = depth <= LMP_DEPTH.get() && legal > (LMP_BASE.get() + depth * depth) * 2 / (3 - improving as i32);
+                let left = (depth - self.reduction(depth, legal) / 100).max(0);
+                let futile = left <= 6 && eval + FUT_BASE.get() + FUT_MUL.get() * left <= alpha;
                 if late || futile {
                     self.board.unmake(m, u);
                     continue;
@@ -338,8 +387,20 @@ impl<'a> Searcher<'a> {
                 -self.search(-beta, -alpha, depth - 1, ply + 1, true, checks)
             } else {
                 let mut reduce = 0;
-                if depth >= 3 && legal > 3 && quiet && !in_check && !checks {
-                    reduce = 1 + (legal > 10) as i32 + (depth > 6) as i32;
+                if depth >= 3 && legal > 2 && !in_check && !checks {
+                    let mut r = self.reduction(depth, legal);
+                    if quiet {
+                        let to = (m.0 >> 6 & 63) as usize;
+                        r -= self.s.history[hist_index(piece)][to] as i32 * 100 / LMR_HIST.get();
+                        r += 80 * !improving as i32;
+                        if m == self.s.killers[ply][0] || m == self.s.killers[ply][1] {
+                            r -= 100;
+                        }
+                    } else {
+                        r /= 2;
+                    }
+                    r -= 100 * pv as i32;
+                    reduce = (r / 100).clamp(0, depth - 2);
                 }
                 let mut score = -self.search(-alpha - 1, -alpha, depth - 1 - reduce, ply + 1, true, checks);
                 if score > alpha && reduce > 0 {
@@ -373,9 +434,15 @@ impl<'a> Searcher<'a> {
                             self.s.killers[ply][1] = self.s.killers[ply][0];
                             self.s.killers[ply][0] = m;
                         }
-                        let h = &mut self.s.history[hist_index(piece)][(m.0 >> 6 & 63) as usize];
-                        let bonus = (depth * depth).min(400) as i16;
-                        *h += bonus - (*h as i32 * bonus as i32 / 16_384) as i16;
+                        let bonus = (HIST_MUL.get() * depth).min(HIST_MAX.get());
+                        self.learn(m, bonus);
+                        // the quiet moves tried before it were worse
+                        for j in start..i {
+                            let other = self.s.moves[j];
+                            if self.board.sq[other.to() as usize] == EMPTY && other.flag() != EN_PASSANT && other.flag() < PROMO {
+                                self.learn(other, -bonus);
+                            }
+                        }
                     }
                     break;
                 }
@@ -388,8 +455,22 @@ impl<'a> Searcher<'a> {
         if legal == 0 {
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
+        if best_move == Move::NONE {
+            best_move = tt_move;
+        }
         self.tt[slot] = Entry { key: check, best: best_move, score: to_tt(best, ply) as i16, depth: depth as i8, bound };
         best
+    }
+
+    /// Late move reduction in 1/100 plies.
+    fn reduction(&self, depth: i32, count: i32) -> i32 {
+        LMR_BASE.get() + LN[depth.min(63) as usize] as i32 * LN[count.min(63) as usize] as i32 * 10_000 / 256 / LMR_DIV.get()
+    }
+
+    fn learn(&mut self, m: Move, bonus: i32) {
+        let piece = self.board.sq[m.from() as usize];
+        let h = &mut self.s.history[hist_index(piece)][(m.0 >> 6 & 63) as usize];
+        *h += (bonus - *h as i32 * bonus.abs() / 16_384) as i16;
     }
 
     fn push_key(&mut self, key: u32) {
@@ -397,19 +478,21 @@ impl<'a> Searcher<'a> {
         self.s.n_keys += 1;
     }
 
-    fn quiesce(&mut self, mut alpha: i32, beta: i32, ply: usize, in_check: bool) -> i32 {
+    fn quiesce(&mut self, mut alpha: i32, beta: i32, ply: usize, in_check: bool, deep: i32) -> i32 {
         self.count_node();
         if self.s.stop {
             return 0;
         }
-        let eval = self.evaluate();
+        // in check every way out counts, at least for the first few plies
+        let evade = in_check && deep < QS_CHECKS.get() && ply < MAX_PLY - 1;
+        let eval = if evade { -MATE + ply as i32 } else { self.evaluate() };
         if eval >= beta || ply >= MAX_PLY - 1 {
             return eval;
         }
         alpha = alpha.max(eval);
 
         let start = self.s.top;
-        let n = pseudo_moves(self.board, &mut self.s.moves[start..], true);
+        let n = pseudo_moves(self.board, &mut self.s.moves[start..], !evade);
         let end = start + n;
         self.s.top = end;
         self.score_moves(start, n, Move::NONE, ply);
@@ -420,9 +503,9 @@ impl<'a> Searcher<'a> {
             let us = self.board.side;
             let victim = (self.board.sq[m.to() as usize] & 7) as usize;
             let attacker = (self.board.sq[m.from() as usize] & 7) as usize;
-            if m.flag() < PROMO {
+            if !evade && m.flag() < PROMO {
                 let gain = VALUE[victim.max(PAWN as usize)];
-                if eval + gain + 200 <= alpha {
+                if eval + gain + QS_MARGIN.get() <= alpha {
                     continue;
                 }
                 // a more valuable piece taking a defended one loses material
@@ -436,7 +519,7 @@ impl<'a> Searcher<'a> {
                 continue;
             }
             let checks = gave_check(self.board, m);
-            let score = -self.quiesce(-beta, -alpha, ply + 1, checks);
+            let score = -self.quiesce(-beta, -alpha, ply + 1, checks, deep + 1);
             self.board.unmake(m, u);
             if self.s.stop {
                 break;

@@ -20,7 +20,18 @@ fn main() {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.first().copied() {
-            Some("uci") => println!("id name WizardBot Mini\nuciok"),
+            Some("uci") => {
+                println!("id name WizardBot Mini");
+                for (name, param) in wbm_engine::params::ALL {
+                    println!("option name {name} type spin default {} min -9999 max 9999", param.get());
+                }
+                println!("uciok");
+            }
+            Some("setoption") if words.len() == 5 => {
+                if let (Some((_, param)), Ok(v)) = (wbm_engine::params::ALL.iter().find(|p| p.0 == words[2]), words[4].parse()) {
+                    param.set(v);
+                }
+            }
             Some("isready") => println!("readyok"),
             Some("position") => {
                 let at = words.iter().position(|&w| w == "moves").unwrap_or(words.len());
