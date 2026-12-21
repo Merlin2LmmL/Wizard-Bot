@@ -885,11 +885,18 @@ pub(crate) fn negamax(
         let stats = S_STATS.get() != 0;
         let level = depth + (stats && best > beta + 45) as i32;
         let bonus = history_bonus(level) + if best_move.0 as u16 == tt_move { BEST_TT.get() } else { 0 };
+        // quiet moves may learn at a pace of their own
+        let (quiet_bonus, quiet_malus) = if Q_BONUS_MUL.get() != 0 {
+            let b = (Q_BONUS_MUL.get() * level - HIST_BONUS_SUB.get()).min(Q_BONUS_MAX.get());
+            (b, b * MALUS.get() / 100)
+        } else {
+            (0, 0)
+        };
         let malus = ((HIST_BONUS_MUL.get() * level - HIST_BONUS_SUB.get()) * MALUS.get() / 100).min(HIST_BONUS_MAX.get() * MALUS_CAP.get() / 100);
         if stats && ply >= 1 && !singular_search {
             let before = state.local.stack[ply - 1];
             if !before.last_move.is_null() && (before.move_count <= 2 || before.last_move == before.killers[0]) {
-                state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, -history_bonus(depth + 1));
+                state.local.history.update_main(pos.side_to_move.opponent().idx(), before.last_move, before.threats, -history_bonus(depth + 1) * PRIOR_MAL.get() / 100);
                 if let Some(pt) = before.piece_to.filter(|_| PRIOR_MALUS.get() != 0) {
                     let prev = prev_moves(&state.local.stack, ply - 1);
                     state.local.history.update_continuation(prev, pt, -history_bonus(depth + 1) * PRIOR_MALUS.get() / 16);
@@ -903,6 +910,7 @@ pub(crate) fn negamax(
                 frame.killers[0] = best_move;
             }
             state.local.history.set_counter(prev[0], best_move);
+            let (bonus, malus) = if quiet_bonus != 0 { (quiet_bonus, quiet_malus) } else { (bonus, malus) };
             state.local.history.update_quiet(pos, best_move, prev, threats, bonus);
             for &q in &quiets[..n_quiets] {
                 state.local.history.update_quiet(pos, q, prev, threats, -malus);

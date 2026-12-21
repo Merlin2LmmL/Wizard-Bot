@@ -62,6 +62,20 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    Q_BONUS_MUL = 0, 0, 1000;
+    Q_BONUS_MAX = 2000, 200, 6000;
+    RATE_MAIN = 16, 2, 80;
+    RATE_C1 = 16, 2, 80;
+    RATE_C2 = 16, 2, 80;
+    RATE_C4 = 16, 2, 80;
+    RATE_C3 = 16, 2, 80;
+    RATE_C6 = 16, 2, 80;
+    RATE_PAWN = 16, 2, 80;
+    PRIOR_MAL = 100, 0, 300;
+    ORD_ESCAPE = 0, 0, 80;
+    ORD_INTO = 0, 0, 80;
+    KILLER_ADD = 0, 0, 40000;
+    COUNTER_ADD = 0, 0, 40000;
     MAIN_W = 16, 0, 64;
     THEIR_HANG = 0, 0, 300;
     ORD_SEE = 0, 0, 40000;
@@ -157,14 +171,14 @@ params! {
     LMP_BASE = 6, 1, 6;
     FUT_BASE = 123, 40, 250;
     FUT_MUL = 99, 30, 180;
-    HIST_PRUNE = 4398, 1000, 8000;
+    HIST_PRUNE = 4398, 1000, 20000;
     SEE_QUIET = 37, 10, 80;
     SEE_CAPTURE = 89, 40, 160;
     SING_MARGIN = 10, 1, 40;
     SING_DOUBLE = 18, -60, 80;
     LMR_BASE = 84, 20, 150;
     LMR_DIV = 273, 150, 400;
-    LMR_HIST_DIV = 10517, 3000, 16000;
+    LMR_HIST_DIV = 10517, 3000, 40000;
     ASP_DELTA = 19, 6, 40;
     QS_FUT = 144, 50, 300;
     CONT1_W = 13, 0, 48;
@@ -205,7 +219,7 @@ params! {
     BNFP_BASE = 21, 0, 150;
     BNFP_MUL = 91, 30, 200;
     NMPV_DEPTH = 13, 8, 24;
-    PRIOR_W = 35, 0, 60;
+    PRIOR_W = 35, 0, 200;
     PRIOR_DELTA = 60, 0, 200;
     ORD_THREAT = 13, 0, 48;
     ORD_CHECK = 11412, 0, 24000;

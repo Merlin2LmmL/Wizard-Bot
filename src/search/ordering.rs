@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, MAIN_W, ORD_CHECK, ORD_SEE, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::*;
 use super::thread_state::Frame;
 use std::mem::MaybeUninit;
 use crate::position::*;
@@ -100,6 +100,12 @@ fn apply(entry: &mut i16, bonus: i32) {
     *entry = (v + bonus - v * bonus.abs() / MAX_HISTORY) as i16;
 }
 
+/// A table learns at its own speed: bonus in sixteenths, within the bounds.
+#[inline]
+fn scaled(bonus: i32, rate: i32) -> i32 {
+    (bonus * rate / 16).clamp(-MAX_HISTORY, MAX_HISTORY)
+}
+
 /// The same for a correction entry, which stays within +/- 1024.
 #[inline]
 fn nudge(entry: &mut i16, bonus: i32) {
@@ -176,25 +182,23 @@ impl History {
 
     /// Plain from-to history only (used to rate the opponent's last move).
     pub(crate) fn update_main(&mut self, color: usize, m: Move, threats: Bitboard, bonus: i32) {
+        let bonus = scaled(bonus, RATE_MAIN.get());
         apply(&mut self.main[color][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
     }
 
     pub(crate) fn update_quiet(&mut self, pos: &Position, m: Move, prev: PrevMoves, threats: Bitboard, bonus: i32) {
-        apply(&mut self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], bonus);
+        apply(&mut self.main[pos.side_to_move.idx()][threat_bucket(threats, m)][m.from_sq() as usize][m.to_sq() as usize], scaled(bonus, RATE_MAIN.get()));
         let pt = piece_to(pos, m);
-        for (i, p) in prev.into_iter().enumerate() {
-            if let Some(p) = p {
-                apply(&mut self.continuation[Self::cont_index(i, p, pt)], bonus);
-            }
-        }
-        apply(&mut self.pawn[pawn_index(pos) % PAWN_HIST * PIECE_TO + pt], bonus);
+        self.update_continuation(prev, pt, bonus);
+        apply(&mut self.pawn[pawn_index(pos) % PAWN_HIST * PIECE_TO + pt], scaled(bonus, RATE_PAWN.get()));
     }
 
     /// Continuation entries only, for a move whose reduced search failed high.
     pub(crate) fn update_continuation(&mut self, prev: PrevMoves, pt: usize, bonus: i32) {
+        let rates = [RATE_C1.get(), RATE_C2.get(), RATE_C4.get(), RATE_C3.get(), RATE_C6.get()];
         for (i, p) in prev.into_iter().enumerate() {
             if let Some(p) = p {
-                apply(&mut self.continuation[Self::cont_index(i, p, pt)], bonus);
+                apply(&mut self.continuation[Self::cont_index(i, p, pt)], scaled(bonus, rates[i]));
             }
         }
     }
@@ -383,16 +387,22 @@ impl<'a> MovePicker<'a> {
                 }
             } else if flag.is_promotion() {
                 BAD_CAPTURE
-            } else if m == self.killers[0] {
+            } else if m == self.killers[0] && KILLER_ADD.get() == 0 {
                 KILLER_1
-            } else if m == self.killers[1] {
+            } else if m == self.killers[1] && KILLER_ADD.get() == 0 {
                 KILLER_2
-            } else if m == counter {
+            } else if m == counter && COUNTER_ADD.get() == 0 {
                 COUNTER
             } else {
                 let mut score = history.quiet(pos, m, self.prev, self.threats);
                 if low_ply_w != 0 {
                     score += history.low_ply(self.ply, m) * low_ply_w / 16;
+                }
+                if m == self.killers[0] || m == self.killers[1] {
+                    score += KILLER_ADD.get();
+                }
+                if m == counter {
+                    score += COUNTER_ADD.get();
                 }
                 let piece = m.piece();
                 if threat_w != 0 {
@@ -402,12 +412,12 @@ impl<'a> MovePicker<'a> {
                         PieceType::Queen => threats[2],
                         _ => 0,
                     };
-                    let value = THREAT_VALUE[piece as usize] * threat_w / 16;
+                    let weight = |own: i32| if own != 0 { own } else { threat_w };
                     if danger & bit(m.from_sq()) != 0 {
-                        score += value;
+                        score += THREAT_VALUE[piece as usize] * weight(ORD_ESCAPE.get()) / 16;
                     }
                     if danger & bit(m.to_sq()) != 0 {
-                        score -= value;
+                        score -= THREAT_VALUE[piece as usize] * weight(ORD_INTO.get()) / 16;
                     }
                 }
                 if let Some(cs) = &check_squares {
