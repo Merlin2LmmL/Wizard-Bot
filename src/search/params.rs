@@ -73,6 +73,7 @@ params! {
     RFPF_THREAT = 15, 0, 100;
     RFPF_ALL = 25, 0, 100;
     LM = 0, 0, 1;
+    LM_MIX = 256, 0, 256;
     LM_SLOPE = 150, 0, 500;
     LM_OFFSET = 0, -400, 600;
     LM_DEEP = 20, 0, 60;

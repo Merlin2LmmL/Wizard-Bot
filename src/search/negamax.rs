@@ -681,7 +681,7 @@ pub(crate) fn negamax(
         if !full_window {
             // Late move reductions
             let mut r = 0;
-            if let Some(fine) = modelled {
+            if let Some(fine) = modelled.filter(|_| LM_MIX.get() == 256) {
                 r = ((fine + 128) >> 8).clamp(0, (new_depth - 1).max(0));
             } else if reducible {
                 r = lmr(depth, move_count);
@@ -753,7 +753,12 @@ pub(crate) fn negamax(
                     if cut_node {
                         f += S_CUT_R.get();
                     }
-                    r = ((r * 256 + f + part) >> 8).max(-S19_LMREXT.get());
+                    let mut fine = r * 256 + f + part;
+                    // let the fitted model have its say next to the rules
+                    if let Some(m) = modelled {
+                        fine += (m + 128 - fine) * LM_MIX.get() / 256;
+                    }
+                    r = (fine >> 8).max(-S19_LMREXT.get());
                 }
                 if S_LMR.get() != 0 {
                     // the parent is far down its list, so this node was unlikely
