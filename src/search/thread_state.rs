@@ -48,6 +48,8 @@ pub struct ThreadLocalSearch {
     pub root_stm: usize,
     /// Nodes spent on the current best root move, for time management.
     pub best_effort: u64,
+    /// Nodes spent on every root move since the search began.
+    pub root_nodes: Vec<(Move, u64)>,
     /// How often another root move took over the lead this iteration.
     pub best_changes: u32,
     pub nodes: u64,
@@ -78,6 +80,7 @@ impl ThreadLocalSearch {
             root_depth: 0,
             root_stm: 0,
             best_effort: 0,
+            root_nodes: Vec::new(),
             best_changes: 0,
             nodes: 0,
             go_token: 0,
@@ -92,6 +95,7 @@ impl ThreadLocalSearch {
 
     /// Forgets what belonged to the last search only.
     pub(crate) fn clear_line(&mut self) {
+        self.root_nodes.clear();
         self.history.clear_low_ply();
         self.history.fade();
         for frame in self.stack.iter_mut() {

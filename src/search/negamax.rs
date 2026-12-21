@@ -753,6 +753,13 @@ pub(crate) fn negamax(
             return 0;
         }
 
+        if root {
+            let spent = state.local.nodes - nodes_before;
+            match state.local.root_nodes.iter_mut().find(|(r, _)| *r == m) {
+                Some((_, n)) => *n += spent,
+                None => state.local.root_nodes.push((m, spent)),
+            }
+        }
         if root && (move_count == 1 || score > alpha) {
             state.local.best_effort = state.local.nodes - nodes_before;
         }

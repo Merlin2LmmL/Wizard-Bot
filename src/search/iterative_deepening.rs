@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
-use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
+use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_EFFORT, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_DEPTH, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -197,7 +197,12 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         let soft = f64::from_bits(SOFT_DEADLINE_BITS.load(Ordering::Relaxed));
         let clock_start = f64::from_bits(CLOCK_START_BITS.load(Ordering::Relaxed)).max(start);
         if soft > 0.0 && !state.local.helper && depth >= 5 {
-            let effort = state.local.best_effort as f64 / (state.local.nodes - nodes_before).max(1) as f64;
+            let effort = if TM_EFFORT.get() != 0 {
+                let best = state.local.root_nodes.iter().find(|(m, _)| *m == best_move).map_or(0, |(_, n)| *n);
+                best as f64 / state.local.nodes.max(1) as f64
+            } else {
+                state.local.best_effort as f64 / (state.local.nodes - nodes_before).max(1) as f64
+            };
             let stability = 1.4 - 0.1 * stable.min(7) as f64;
             let trend = TM_TREND.get();
             let falling = if trend != 0 {

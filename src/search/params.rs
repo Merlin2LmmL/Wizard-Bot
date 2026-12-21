@@ -237,6 +237,7 @@ params! {
     QS_HIST = 24, 0, 400;
     LOW_PLY_W = 1, 0, 48;
     TM_BMC = 0, 0, 150;
+    TM_EFFORT = 0, 0, 1;
 }
 
 /// Sets the parameter called `name` (any letter case); false if there is none.
