@@ -161,7 +161,7 @@ params! {
     SEE_QUIET = 37, 10, 80;
     SEE_CAPTURE = 89, 40, 160;
     SING_MARGIN = 10, 1, 40;
-    SING_DOUBLE = 18, 5, 80;
+    SING_DOUBLE = 18, -60, 80;
     LMR_BASE = 84, 20, 150;
     LMR_DIV = 273, 150, 400;
     LMR_HIST_DIV = 10517, 3000, 16000;
@@ -195,7 +195,7 @@ params! {
     LMR_PARENT = 86, 0, 200;
     HIND_UP = 1, 1, 4;
     HIND_DOWN = 16, 0, 200;
-    SING_TRIPLE = 90, 30, 200;
+    SING_TRIPLE = 90, -60, 200;
     SING_NEG_TT = 3, 0, 3;
     SING_NEG_CUT = 3, 0, 3;
     SING_MC_W = 8, 5, 10;
