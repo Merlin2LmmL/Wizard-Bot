@@ -562,6 +562,7 @@ class Bot:
                 self.pending = None
             if game_id in self.games:
                 return
+            self.accepted = 0
             used = {g.slot for g in self.games.values()}
             slot = next(i for i in range(len(used) + 1) if i not in used)
             thread = self.games[game_id] = Game(self, game_id, slot)
@@ -615,7 +616,9 @@ class Bot:
         if is_bot and self.state.count_recent("bot_games", 24 * HOUR) >= self.config["limits"]["bot_games_per_day"]:
             return "later"
         with self.lock:
-            if len(self.games) + bool(self.pending) >= self.config["max_games"]:
+            # an accepted game takes a moment to start and needs its board already
+            starting = time.time() - self.accepted < 15
+            if len(self.games) + bool(self.pending) + starting >= self.config["max_games"]:
                 return "busy"
         return None
 
@@ -762,6 +765,8 @@ class Bot:
                     return
                 pending, self.pending = self.pending, None
                 log.info("%s didn't answer", pending["user"])
+                # it stays open otherwise, and some bots accept minutes later
+                self.api.request("POST", f"/api/challenge/{pending['id']}/cancel")
                 self.back_off(pending["user"], "ignored", "no answer")
             busy = len(self.games) >= self.config["max_games"]
         if busy or self.paused.is_set() or not rules["enabled"] or self.games_left() <= 0:
