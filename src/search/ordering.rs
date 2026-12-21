@@ -373,8 +373,9 @@ impl<'a> MovePicker<'a> {
         for i in self.next..self.moves.len() {
             let m = self.moves[i];
             let flag = m.flag();
+            let mut unsure = false;
             let score = if m.0 as u16 == self.tt_move {
-                1 << 30
+                1 << 29
             } else if flag.is_capture() || flag == MoveFlag::PromoQ {
                 let victim = if flag.is_capture() { piece_value(m.captured()) } else { 0 };
                 let capture_hist = if cap_w != 0 { history.capture(pos, m) * cap_w / 16 } else { history.capture(pos, m) / 8 };
@@ -433,14 +434,13 @@ impl<'a> MovePicker<'a> {
                         score += check_bonus;
                     }
                 }
-                // nothing can take there unless the square or the line opened
-                // by leaving is attacked
-                if ORD_SEE.get() != 0 && self.threats & (bit(m.from_sq()) | bit(m.to_sq())) != 0 && !see_ge(pos, m, 0) {
-                    score -= ORD_SEE.get();
-                }
+                // Nothing can take there unless the square or the line opened
+                // by leaving is attacked. Whether the move loses material is
+                // only worked out once it is about to be picked.
+                unsure = ORD_SEE.get() != 0 && self.threats & (bit(m.from_sq()) | bit(m.to_sq())) != 0;
                 score
             };
-            self.scores[i] = MaybeUninit::new(score);
+            self.scores[i] = MaybeUninit::new(score * 2 + unsure as i32);
         }
         self.scored = true;
     }
@@ -462,12 +462,21 @@ impl<'a> MovePicker<'a> {
         }
         // SAFETY: score_rest filled every score from the first unpicked move on.
         let score = |s: &[MaybeUninit<i32>; MAX_MOVES], i: usize| unsafe { s[i].assume_init() };
-        let mut best = self.next;
-        for i in self.next + 1..len {
-            if score(&self.scores, i) > score(&self.scores, best) {
-                best = i;
+        let best = loop {
+            let mut best = self.next;
+            for i in self.next + 1..len {
+                if score(&self.scores, i) > score(&self.scores, best) {
+                    best = i;
+                }
             }
-        }
+            // an odd score still has the question of losing material open
+            let s = score(&self.scores, best);
+            if s & 1 == 0 {
+                break best;
+            }
+            let penalty = if see_ge(pos, self.moves[best], 0) { 0 } else { 2 * ORD_SEE.get() };
+            self.scores[best] = MaybeUninit::new(s - 1 - penalty);
+        };
         self.moves.swap(self.next, best);
         self.scores.swap(self.next, best);
         self.next += 1;
