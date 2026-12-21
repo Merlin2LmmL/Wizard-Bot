@@ -1,6 +1,6 @@
 use crate::bitboard::*;
 use crate::movegen::{compute_checking_squares, see_ge};
-use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, MAIN_W, ORD_CHECK, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
+use super::params::{CAP_ORD_W, CONT1_W, CONT2_W, CONT3_W, CONT4_W, CONT6_W, CORR_CONT4_DIV, CORR_CONT_DIV, CORR_MINOR_DIV, CORR_PAWN_DIV, CORR_PIECE_DIV, HIST_KEEP, TT_FIRST, LOW_PLY_W, MAIN_W, ORD_CHECK, ORD_SEE, ORD_THREAT, PAWN_HIST_W, THREAT_HIST};
 use super::thread_state::Frame;
 use std::mem::MaybeUninit;
 use crate::position::*;
@@ -422,6 +422,11 @@ impl<'a> MovePicker<'a> {
                     if checking & bit(m.to_sq()) != 0 && see_ge(pos, m, -75) {
                         score += check_bonus;
                     }
+                }
+                // nothing can take there unless the square or the line opened
+                // by leaving is attacked
+                if ORD_SEE.get() != 0 && self.threats & (bit(m.from_sq()) | bit(m.to_sq())) != 0 && !see_ge(pos, m, 0) {
+                    score -= ORD_SEE.get();
                 }
                 score
             };

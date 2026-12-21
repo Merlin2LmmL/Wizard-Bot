@@ -64,6 +64,7 @@ pub use kind::Param;
 params! {
     MAIN_W = 16, 0, 64;
     THEIR_HANG = 0, 0, 300;
+    ORD_SEE = 0, 0, 40000;
     FUT_FLAT = 0, 0, 1;
     FUTF_BASE = 130, 0, 300;
     FUTF_MUL = 12, 0, 80;

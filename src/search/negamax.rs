@@ -501,6 +501,9 @@ pub(crate) fn negamax(
         // Shallow pruning, once we have at least one non-losing line
         if !root && best > -MATE_BOUND && pos.non_pawn_king_material(pos.side_to_move) {
             let lmr_depth = (depth - lmr(depth, move_count + 1)).max(0);
+            // a quiet move can only lose material if something attacks the square
+            // it goes to, or might once it has left its own
+            let exposed = threats & (1 << m.from_sq() | 1 << m.to_sq()) != 0 || THREAT_HIST.get() == 0;
             if is_quiet && !checks {
                 // Late move pruning
                 let mut limit = (LMP_BASE.get() + depth * depth) / (2 - improving as i32);
@@ -552,7 +555,7 @@ pub(crate) fn negamax(
                     if lmr_depth <= 4 && history < -HIST_PRUNE.get() * depth {
                         continue;
                     }
-                    if lmr_depth <= 8 && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
+                    if lmr_depth <= 8 && exposed && !see_ge(pos, m, -SEE_QUIET.get() * lmr_depth * lmr_depth) {
                         continue;
                     }
                 }
