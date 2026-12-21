@@ -491,7 +491,17 @@ pub(crate) fn negamax(
             let lmr_depth = (depth - lmr(depth, move_count + 1)).max(0);
             if is_quiet && !checks {
                 // Late move pruning
-                if move_count >= (LMP_BASE.get() + depth * depth) / (2 - improving as i32) {
+                let mut limit = (LMP_BASE.get() + depth * depth) / (2 - improving as i32);
+                if LMP_EVAL.get() != 0 && !in_check {
+                    // late moves succeed mostly where the eval is near alpha or above
+                    limit = limit * (100 + (eval - alpha).clamp(-1000, 1000) * LMP_EVAL.get() / 100).clamp(50, 250) / 100;
+                }
+                if move_count >= limit.max(1) {
+                    skip_quiets = true;
+                    continue;
+                }
+                // like the margin for reverse futility, this one hardly needs the depth
+                if FUT_FLAT.get() != 0 && !in_check && depth <= 12 && eval + FUTF_BASE.get() + FUTF_MUL.get() * depth <= alpha {
                     skip_quiets = true;
                     continue;
                 }

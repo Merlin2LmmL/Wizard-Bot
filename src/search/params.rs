@@ -62,6 +62,10 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    FUT_FLAT = 0, 0, 1;
+    FUTF_BASE = 130, 0, 300;
+    FUTF_MUL = 12, 0, 80;
+    LMP_EVAL = 0, 0, 400;
     RFP_FLAT = 0, 0, 1;
     RFPF_BASE = 60, 0, 200;
     RFPF_MUL = 12, 0, 60;
