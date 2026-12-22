@@ -119,6 +119,10 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         }
 
         let mut delta = super::params::ASP_DELTA.get();
+        // a search that has settled can start with a narrower window
+        if stable >= 3 {
+            delta -= delta * ASP_STABLE.get() / 100;
+        }
         // centre on the running average rather than on the last score alone
         let centre = if ASP_AVG.get() != 0 && score.abs() < 2000 { (score + average) / 2 } else { score };
         let (mut alpha, mut beta) = if depth >= 5 {

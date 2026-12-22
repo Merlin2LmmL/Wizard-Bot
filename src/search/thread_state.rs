@@ -25,6 +25,13 @@ pub struct Frame {
     pub cutoffs: i32,
     /// Number of the move being searched at this ply.
     pub move_count: i32,
+    /// What the continuation histories are keyed by: piece_to, told apart by
+    /// whether the move captured and whether it answered a check.
+    pub cont_key: Option<usize>,
+    /// How far the line has strayed from the first moves, summed over its nodes.
+    pub lateral: i32,
+    /// Number of first moves in a row that led here.
+    pub chain: i32,
     /// The node at this ply is or was on a principal variation.
     pub tt_pv: bool,
     /// Squares the opponent attacks, for the threat-aware quiet history.
@@ -71,7 +78,7 @@ impl ThreadLocalSearch {
     pub fn new() -> Self {
         ThreadLocalSearch {
             history: History::new(),
-            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0, move_count: 0, tt_pv: false, threats: 0 }; MAX_PLY + 4],
+            stack: [Frame { static_eval: 0, piece_to: None, killers: [Move::NULL; 2], last_move: Move::NULL, reduction: 0, cutoffs: 0, move_count: 0, cont_key: None, lateral: 0, chain: 0, tt_pv: false, threats: 0 }; MAX_PLY + 4],
             pv: vec![[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             rep_stack: Vec::with_capacity(512),
@@ -104,6 +111,7 @@ impl ThreadLocalSearch {
         for frame in self.stack.iter_mut() {
             frame.killers = [Move::NULL; 2];
             frame.piece_to = None;
+            frame.cont_key = None;
         }
     }
 

@@ -18,8 +18,15 @@ pub(crate) type PrevMoves = [Option<usize>; PREV_PLIES];
 
 pub(crate) fn prev_moves(stack: &[Frame], ply: usize) -> PrevMoves {
     let used = [true, true, true, CONT3_W.get() != 0, CONT6_W.get() != 0];
-    std::array::from_fn(|i| if used[i] && ply >= PREV_DISTANCES[i] { stack[ply - PREV_DISTANCES[i]].piece_to } else { None })
+    std::array::from_fn(|i| if used[i] && ply >= PREV_DISTANCES[i] { stack[ply - PREV_DISTANCES[i]].cont_key } else { None })
 }
+/// Continuation tables per distance: quiet or capture, in check or not.
+const CONT_KINDS: usize = 4;
+/// Key of a move for the continuation histories of the moves after it.
+pub(crate) fn cont_key(piece_to: usize, capture: bool, in_check: bool) -> usize {
+    piece_to + PIECE_TO * ((CONT_DIM.get() > 0 && capture) as usize + 2 * (CONT_DIM.get() > 1 && in_check) as usize)
+}
+
 /// Plies near the root that keep their own from-to history.
 pub(crate) const LOW_PLIES: usize = 4;
 
@@ -148,7 +155,7 @@ impl History {
         History {
             main: Box::new([[[[0; 64]; 64]; 4]; 2]),
             capture: Box::new([[0; 8]; PIECE_TO]),
-            continuation: vec![0; PREV_PLIES * PIECE_TO * PIECE_TO],
+            continuation: vec![0; PREV_PLIES * CONT_KINDS * PIECE_TO * PIECE_TO],
             counter: Box::new([Move::NULL; PIECE_TO]),
             pawn: vec![0; PAWN_HIST * PIECE_TO],
             correction: Box::new([[[0; CORR_SIZE]; 2]; 3]),
@@ -161,7 +168,7 @@ impl History {
 
     #[inline]
     fn cont_index(i: usize, prev: usize, pt: usize) -> usize {
-        (i * PIECE_TO + prev) * PIECE_TO + pt
+        (i * CONT_KINDS * PIECE_TO + prev) * PIECE_TO + pt
     }
 
     /// Combined quiet-move score. `prev` holds the piece-to indices of the
@@ -238,12 +245,12 @@ impl History {
     }
 
     pub(crate) fn counter(&self, prev: Option<usize>) -> Move {
-        prev.map_or(Move::NULL, |p| self.counter[p])
+        prev.map_or(Move::NULL, |p| self.counter[p % PIECE_TO])
     }
 
     pub(crate) fn set_counter(&mut self, prev: Option<usize>, m: Move) {
         if let Some(p) = prev {
-            self.counter[p] = m;
+            self.counter[p % PIECE_TO] = m;
         }
     }
 

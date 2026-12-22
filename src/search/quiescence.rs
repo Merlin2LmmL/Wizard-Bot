@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
-use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, PREV_PLIES};
-use super::params::{QS_CONT, QS_SEE, QS_SEEALPHA, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::ordering::{cont_key, piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, PREV_PLIES};
+use super::params::*;
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -110,7 +110,9 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
     let mut quiet_evasions = 0;
     while let Some(m) = picker.next(pos, &state.local.history) {
         if !in_check {
-            if !see_ge(pos, m, -QS_SEE.get()) {
+            // a capture that has often worked may lose a little more
+            let slack = if QS_SEE_HIST.get() != 0 { state.local.history.capture(pos, m) * QS_SEE_HIST.get() / 1024 } else { 0 };
+            if !see_ge(pos, m, -(QS_SEE.get() + slack)) {
                 continue;
             }
             if let Some(ctx) = &check_ctx {
@@ -148,7 +150,9 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
         searched += 1;
         state.shared.tt.prefetch(pos.key_after(m));
 
-        state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+        let moved = piece_to(pos, m);
+        state.local.stack[ply].piece_to = Some(moved);
+        state.local.stack[ply].cont_key = Some(cont_key(moved, m.flag().is_capture(), in_check));
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
         let score = -search(pos, state, -beta, -alpha, ply + 1, false);
@@ -179,7 +183,9 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
             if m.flag().is_capture() || m.flag().is_promotion() || !gives_check(pos, m, &ctx) || !see_ge(pos, m, 0) {
                 continue;
             }
-            state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+            let moved = piece_to(pos, m);
+            state.local.stack[ply].piece_to = Some(moved);
+            state.local.stack[ply].cont_key = Some(cont_key(moved, false, false));
             state.push_rep(pos.zobrist_key);
             pos.make_move(m);
             let score = -search(pos, state, -beta, -alpha, ply + 1, false);

@@ -1,5 +1,5 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
-use super::ordering::{piece_to, piece_under_threat, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
+use super::ordering::{cont_key, piece_to, piece_under_threat, prev_moves, quiet_threats, LastMoves, MovePicker, LOW_PLIES, PREV_PLIES};
 use super::quiescence::quiescence;
 use super::reduction::{reduction, Features};
 use super::thread_state::SearchState;
@@ -216,7 +216,7 @@ pub(crate) fn negamax(
     }
 
     // a quiet move that made the eval swing earns or loses history for it
-    if S19_EVALDIFF.get() != 0 && !in_check && !singular_search && ply >= 1 {
+    if S19_EVALDIFF.get() != 0 && !in_check && !singular_search && ply >= 1 && (EVALDIFF_NEW.get() == 0 || tt.map_or(true, |e| e.depth < 0)) {
         let before = state.local.stack[ply - 1];
         if !before.last_move.is_null() && before.static_eval != NO_EVAL {
             let diff = (-(before.static_eval + eval)).clamp(-91, 93) + 29;
@@ -342,6 +342,9 @@ pub(crate) fn negamax(
                 NMP_BASE.get() + depth / NMP_DEPTH_DIV.get() + ((estimate - beta) / NMP_EVAL_DIV.get()).min(3)
             };
             state.local.stack[ply].piece_to = None;
+            state.local.stack[ply].cont_key = None;
+            state.local.stack[ply + 1].lateral = state.local.stack[ply].lateral;
+            state.local.stack[ply + 1].chain = 0;
             state.local.stack[ply].last_move = Move::NULL;
             state.push_rep(pos.zobrist_key);
             let halfmove = pos.halfmove_clock;
@@ -417,7 +420,11 @@ pub(crate) fn negamax(
             if !see_ge(pos, m, probcut_beta - eval) {
                 continue;
             }
-            state.local.stack[ply].piece_to = Some(piece_to(pos, m));
+            let moved = piece_to(pos, m);
+            state.local.stack[ply].piece_to = Some(moved);
+            state.local.stack[ply].cont_key = Some(cont_key(moved, true, false));
+            state.local.stack[ply + 1].lateral = state.local.stack[ply].lateral;
+            state.local.stack[ply + 1].chain = 0;
             state.local.stack[ply].last_move = Move::NULL;
             state.push_rep(pos.zobrist_key);
             pos.make_move(m);
@@ -524,6 +531,9 @@ pub(crate) fn negamax(
                     // late moves succeed mostly where the eval is near alpha or above
                     limit = limit * (100 + (eval - alpha).clamp(-1000, 1000) * LMP_EVAL.get() / 100).clamp(50, 250) / 100;
                 }
+                if LMP_HIST.get() != 0 {
+                    limit += (history / LMP_HIST.get()).clamp(-limit / 2, limit);
+                }
                 if move_count >= limit.max(1) {
                     skip_quiets = true;
                     continue;
@@ -627,6 +637,9 @@ pub(crate) fn negamax(
                     if S19_SINGDEEP.get() != 0 {
                         depth += 1;
                     }
+                    if is_pv && SING_PV.get() != 0 && score < singular_beta - SING_PV.get() {
+                        extension = 2;
+                    }
                     if !is_pv && score < singular_beta - SING_DOUBLE.get() {
                         extension = 2;
                         if X_SING.get() != 0 && score < singular_beta - SING_TRIPLE.get() {
@@ -701,6 +714,10 @@ pub(crate) fn negamax(
         state.shared.tt.prefetch(pos.key_after(m));
         let moved = piece_to(pos, m);
         state.local.stack[ply].piece_to = Some(moved);
+        state.local.stack[ply].cont_key = Some(cont_key(moved, is_capture, in_check));
+        let (lateral, chain) = (state.local.stack[ply].lateral, state.local.stack[ply].chain);
+        state.local.stack[ply + 1].lateral = lateral + (move_count - 1).min(8);
+        state.local.stack[ply + 1].chain = if move_count == 1 { chain + 1 } else { 0 };
         state.local.stack[ply].last_move = if is_quiet { m } else { Move::NULL };
         state.push_rep(pos.zobrist_key);
         pos.make_move(m);
@@ -744,6 +761,9 @@ pub(crate) fn negamax(
                 if X_LMR.get() != 0 {
                     // finer terms in 1/256 plies, added to the base reduction
                     let mut f = -few_moves;
+                    // the further the line has strayed from the main one the less it matters
+                    f += LATERAL.get() * (lateral.min(30) - 10) / 10;
+                    f -= CHAIN.get() * chain.min(6) / 2;
                     if let Some(e) = tt.filter(|e| e.depth >= 0) {
                         if tt_score <= alpha {
                             f += LMR_TT_LE_ALPHA.get();

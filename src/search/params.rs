@@ -62,6 +62,14 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    LATERAL = 0, -200, 200;
+    CHAIN = 0, -200, 200;
+    QS_SEE_HIST = 0, 0, 32;
+    ASP_STABLE = 0, 0, 80;
+    EVALDIFF_NEW = 0, 0, 1;
+    CONT_DIM = 0, 0, 2;
+    LMP_HIST = 0, 0, 20000;
+    SING_PV = 0, 0, 300;
     CUT_EXT = 0, 0, 1;
     FIRST_RED = 0, 0, 1200;
     BONUS_N = 0, 0, 64;
