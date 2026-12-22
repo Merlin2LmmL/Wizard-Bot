@@ -405,7 +405,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         if !has_legal {
             let in_check = crate::movegen::is_in_check(&state.pos, state.pos.side_to_move);
             if in_check {
-                // Checkmate: positive mate 0 per Stockfish convention (captured session reference)
+                // Checkmate: positive mate 0 per Stockfish convention
                 send("info depth 0 score mate 0 pv (none)");
             } else {
                 // Stalemate

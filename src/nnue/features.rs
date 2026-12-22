@@ -112,22 +112,7 @@ pub const DIMENSIONS: u32 = SQUARE_NB as u32 * PS_NB / 2;
 /// Stockfish/src/nnue/features/half_ka_v2_hm.h:122
 pub const MAX_ACTIVE_DIMENSIONS: usize = 32;
 
-/// Fixed-capacity, stack-allocated replacement for the `Vec<u32>` this used
-/// to collect active feature indices into.
-///
-/// PERF FIX: `append_active_indices` runs twice per `evaluate()` call (once
-/// per perspective) and `evaluate()` itself is called from nearly every
-/// search node (every static eval in negamax.rs's reverse-futility/futility
-/// margins, every quiescence stand-pat). With `MAX_ACTIVE_DIMENSIONS` fixed
-/// at compile time, there is no reason this needs a heap allocation at
-/// all -- the old `Vec::with_capacity(32)` in accum.rs still pays for one
-/// per call regardless of the pre-reserved capacity (allocation, not
-/// reallocation, was always the cost here). Under `parallel-search`,
-/// multiple root-move threads were also all hitting the global allocator
-/// concurrently for this same tiny, short-lived buffer on every node. A
-/// plain `[u32; 32]` + length counter removes this entirely; this is purely
-/// a representation change, the values pushed and their order are
-/// identical to before.
+/// The active features, on the stack: this runs in nearly every node.
 pub struct ActiveIndices {
     data: [u32; MAX_ACTIVE_DIMENSIONS],
     len: usize,

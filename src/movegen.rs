@@ -806,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn gives_check_discovered_check_matches_handoff_position() {
+    fn gives_check_sees_discovered_checks() {
         // The confirmed ply-158 outlier position: Nd5-f6+ is a discovered
         // check (knight vacates d5, unmasking the rook on d4's attack down
         // the d-file onto the black king... actually onto black's own
