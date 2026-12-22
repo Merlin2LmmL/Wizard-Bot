@@ -20,6 +20,14 @@ cargo build --release --features parallel-search --bin uci_binary --jobs 24
 ./target/release/uci_binary
 ```
 
+For the fastest binary use the profile guided build (needs `llvm-profdata` from the Rust `llvm-tools` component and Python 3):
+
+```bash
+sh tools/pgo.sh wizardbot
+```
+
+Adding the feature `fixed-params` turns the tunable search parameters into constants, which is a little faster but leaves no `setoption` for them.
+
 Then send UCI commands via stdin, for example:
 
 ```
@@ -46,7 +54,9 @@ This creates `dist/` with the deployable files and `pkg/` with the WASM module.
 - **NNUE evaluation**: Uses a neural network (`nn-5af11540bbfe.nnue`, CC0 license) for position evaluation.
 - **UCI protocol**: Supports `uci`, `isready`, `position`, `go`, `stop`, `quit`, and time/movetime controls.
 - **Opening book**: Uses `openings.js` for book moves in the opening phase.
-- **Threading (native only)**: The `parallel-search` feature enables Rayon-based multi-core root search, but requires the native binary (`uci_binary`), not the WASM build.
+- **Threading (native only)**: The `parallel-search` feature enables multi-core search (Lazy SMP), but requires the native binary (`uci_binary`), not the WASM build.
+- **Adjustable strength**: `UCI_LimitStrength` / `UCI_Elo` for games against people.
+- **Lichess bot**: `lichess/matchmaker.py` challenges other bots, accepts challenges and plays endings with up to seven pieces from the Lichess tablebase.
 
 ## License
 
@@ -63,3 +73,5 @@ The neural network weights (`nn-5af11540bbfe.nnue`) are released by Fishtest, St
 - `openings.js` — Opening book data (JSON format inside a JS file)
 - `build_wasm.sh` — Script to compile and package the WASM build
 - `build_server.sh` — Script to compile the native server binary
+- `lichess/` — Lichess bot
+- `tools/` — Benchmarks and the scripts used to test and tune the search: `factor.py` (screens many switches at once in games), `spsa.py` (tunes parameters by self-play), `movequality.py`, `bookcheck.py` / `bookfilter.py` (vet the opening book)
