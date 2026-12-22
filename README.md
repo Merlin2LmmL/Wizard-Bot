@@ -1,78 +1,79 @@
+<div align="center">
+
 # WizardBot
 
-A chess engine in Rust with one goal: **beat Stockfish.**
+**A chess engine in Rust, built to beat Stockfish.**
 
-It started as a bit of JavaScript on [a small website of mine](https://merlin2lmml.github.io/chess.lab/builder/). That one was fun, but not exactly good at chess. So I started over in Rust, put it on Lichess, and got hooked on making it stronger. In TCEC, Reckless showed that a newcomer can make it to the final and challenge Stockfish. That's where I want to go, with an engine that is built for exactly that opponent.
+<a href="https://lichess.org/@/PlayAgainstMyBot/tv"><img alt="Bot online" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fusers%2Fstatus%3Fids%3DPlayAgainstMyBot&query=%24%5B0%5D.online&label=bot%20online&color=brightgreen&logo=lichess&style=flat-square"></a>
+<a href="https://lichess.org/@/PlayAgainstMyBot/perf/bullet"><img alt="Bullet rating" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FPlayAgainstMyBot&query=%24.perfs.bullet.rating&label=bullet&color=blue&logo=lichess&style=flat-square"></a>
+<a href="https://lichess.org/@/PlayAgainstMyBot/perf/blitz"><img alt="Blitz rating" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FPlayAgainstMyBot&query=%24.perfs.blitz.rating&label=blitz&color=blue&logo=lichess&style=flat-square"></a>
+<a href="https://lichess.org/@/PlayAgainstMyBot/perf/rapid"><img alt="Rapid rating" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FPlayAgainstMyBot&query=%24.perfs.rapid.rating&label=rapid&color=blue&logo=lichess&style=flat-square"></a>
+<a href="https://lichess.org/@/PlayAgainstMyBot/all"><img alt="Games played" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FPlayAgainstMyBot&query=%24.count.all&label=games&color=lightgrey&logo=lichess&style=flat-square"></a>
+<br>
+<a href="https://github.com/Merlin2LmmL/Wizard-Bot/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Merlin2LmmL/Wizard-Bot?style=flat-square"></a>
+<a href="https://github.com/Merlin2LmmL/Wizard-Bot/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/Merlin2LmmL/Wizard-Bot?style=flat-square"></a>
+<a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Merlin2LmmL/Wizard-Bot?style=flat-square"></a>
 
-## Where it stands
+[Play against it](https://lichess.org/?user=PlayAgainstMyBot#friend) · [Watch it live](https://lichess.org/@/PlayAgainstMyBot/tv) · [Download](https://github.com/Merlin2LmmL/Wizard-Bot/releases/latest) · [Changelog](CHANGELOG.md)
 
-Every number here comes from matches I ran myself, with 1 thread and the same hardware for both sides. The ± is the 95 % error margin.
+</div>
 
-| Date | Version | Opponent | Conditions | Result |
-|---|---|---|---|---|
-| 10 Dec 2026 | search rewrite | Stockfish 19 limited to 3000 Elo | 10 s + 0.1 s, 100 games | 92.5 % |
-| 18 Dec 2026 | after 10.0 | Reckless | 10 s + 0.1 s, 1200 games | −133 ± 10 Elo |
-| 22 Dec 2026 | 10.1 | Reckless | 25,000 nodes per move, 1000 games | −87 ± 13 Elo |
-| 22 Dec 2026 | in development | Reckless | 25,000 nodes per move, 1000 games | **+46 ± 12 Elo** |
-| 22 Dec 2026 | in development | Reckless | 4 s + 0.04 s, 1000 games | +7 ± 9 Elo |
-| 22 Dec 2026 | in development | Stockfish 19 | 25,000 nodes per move, 1000 games | −9 ± 11 Elo |
+WizardBot started in summer 2026 as a small JavaScript engine that looked four half-moves ahead, on [a website I made for building chess engines](https://merlin2lmml.github.io/chess.lab/builder/). It is now a Rust engine that looks at more than a million positions per second and plays on Lichess.
 
-The version in development uses the network of Stockfish 19. It holds its own when both sides look at the same number of positions, but Stockfish is still faster, so on the clock there is work left.
+Most engines try to be good against everyone. This one has a single opponent in mind.
 
-## Play against it
+## Strength
 
-The bot is [PlayAgainstMyBot](https://lichess.org/@/PlayAgainstMyBot) on Lichess. It takes challenges from bots and people.
+| Version | Date | Elo | What was new |
+|---|---|---:|---|
+| 11 | in progress | 3700 | new search, bigger network |
+| 10.1 | 22 Dec 2026 | **3650** | faster network, screened search changes |
+| 10.0 | 17 Dec 2026 | 3500 | plays like a person on request |
+| 9.5 | 13 Dec 2026 | 3450 | tuned by self-play, thinks on the opponent's time |
+| 9.0 | 9 Dec 2026 | 3300 | new search |
+| 8.0 | 15 Sep 2026 | 2450 | Lichess bot |
+| 7.0 | 9 Sep 2026 | 2600 | rewritten in Rust, neural network |
+| 2.0 | 1 Sep 2026 | 1400 | JavaScript, better search |
+| 1.0 | 21 Jul 2026 | 1400 | first JavaScript engine |
 
-| | Rating | Games |
-|---|---|---|
-| Bullet | 2844 | 121 |
-| Blitz | 2865 | 607 |
-| Rapid | 2901 | 54 |
+```mermaid
+xychart-beta
+    x-axis ["1.0", "2.0", "7.0", "8.0", "9.0", "9.5", "10.0", "10.1", "11"]
+    y-axis "Elo" 1000 --> 4000
+    line [1400, 1400, 2600, 2450, 3300, 3450, 3500, 3650, 3700]
+```
 
-350 wins, 279 draws, 185 losses in total (22 December 2026). It runs on a single core of an old i5, so there is some room.
+Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`).
 
-## What's next
+## The plan
 
-- [x] Level with Reckless on the clock
-- [ ] A network of its own, trained on the positions Stockfish gets wrong
-- [ ] A network that knows when it is unsure, so the search looks closer there
-- [ ] Strong play with many threads and long time controls
-- [ ] 3000 on Lichess
-- [ ] A tournament
-- [ ] Beat Stockfish
+**Version 11** comes with a new search and a new network. In my tests it already scores more than half of the points against [Reckless](https://github.com/codedeliveryservice/Reckless), one of the strongest engines there is.
 
-## Build it
+**After that, WizardBot gets a network of its own.** It learns from games against Stockfish, above all from the positions Stockfish judged wrong. It also says how sure it is, so the search can look closer where it isn't.
 
-You need Rust and a C compiler.
+**Then it's time for tournaments**, and for the opponent it was made for.
+
+## Run it
+
+Get the binary from the [latest release](https://github.com/Merlin2LmmL/Wizard-Bot/releases/latest) and add it to any chess program that supports UCI, or build it yourself with Rust:
 
 ```bash
 cargo build --release --features parallel-search --bin uci_binary
-./target/release/uci_binary
 ```
 
-It speaks UCI, so it works in any chess GUI. The fastest build is `sh tools/pgo.sh wizardbot`. It needs Python 3 and `llvm-profdata` from Rust's `llvm-tools`. For the browser there is `bash build_wasm.sh`.
+`sh tools/pgo.sh wizardbot` makes the fastest build for your machine, `bash build_wasm.sh` the one for the browser.
 
-Options worth knowing:
+| Option | What it does |
+|---|---|
+| `Hash` | memory for positions already seen, in MB |
+| `Threads` | number of CPU threads, 0 for all |
+| `UCI_LimitStrength`, `UCI_Elo` | plays like a person of 1500 to 2500 |
+| `Contempt` | how much it avoids a draw |
 
-- `Hash`, `Threads`: the usual
-- `UCI_LimitStrength`, `UCI_Elo`: plays like a person of 1500 to 2500
-- `Contempt`: how much it dislikes a draw
+## Thanks to
 
-## What's in here
-
-- `src/`: the engine
-- `lichess/`: the bot that finds opponents and plays
-- `tools/`: benchmarks and everything for testing and tuning
-- `openings.js`: the opening book
-
-There is also WizardBot Mini on the branch `wizardbot-mini`, small enough to run on a game controller.
-
-## Thanks
-
-- [Stockfish](https://github.com/official-stockfish/Stockfish): for its networks (CC0). The network code and many search ideas in version 10 come from there, too.
-- [Reckless](https://github.com/codedeliveryservice/Reckless): for search ideas, and for showing that it can be done.
-- [fastchess](https://github.com/Disservin/fastchess): for thousands of test games.
+[Stockfish](https://github.com/official-stockfish/Stockfish) for its networks (CC0) and for the network code and many search ideas in version 10, [Reckless](https://github.com/codedeliveryservice/Reckless) for more search ideas, and [fastchess](https://github.com/Disservin/fastchess) for running the test games.
 
 ## License
 
-GPL-2.0, see `LICENSE`. The network file is CC0.
+[GPL-2.0](LICENSE). The network file is CC0.

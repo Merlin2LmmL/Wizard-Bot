@@ -35,3 +35,9 @@
 
 ## 7.0 (9 September 2026)
 - First public version in Rust, native and in the browser
+
+## 2.0 (1 September 2026)
+- JavaScript: better move ordering, follows captures to the end, null moves
+
+## 1.0 (21 July 2026)
+- First engine, in JavaScript, looks four half-moves ahead
