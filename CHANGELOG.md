@@ -1,0 +1,37 @@
+# Changelog
+
+## 11 (in progress)
+- New search, written as one system instead of piece by piece
+- Network with threats and pawn pairs as inputs, evaluated incrementally
+- New time management: looks at how settled the search is, and time spent pondering counts
+- Never flags in long games without increment, loads the network before the clock starts
+
+## 10.1 (22 December 2026)
+- Two rounds of search changes picked by large screening matches
+- 14 % faster network, hash entries fetched ahead
+- Searches deeper than 32 plies, threads remember what they learned between moves
+- Opening book: fixed keys, weak lines removed
+- Lichess bot plays endings with up to seven pieces from the tablebase
+
+## 10.0 (17 December 2026)
+- Plays like a person of 1500 to 2500 on request (`UCI_LimitStrength`, `UCI_Elo`)
+- Clock: plans for longer games without increment, watches the opponent's time
+- Opening book varies from game to game and skips losing lines
+- First release of WizardBot Mini for a game controller
+
+## 9.5 (13 December 2026)
+- Search constants tuned by self-play
+- Thinks on the opponent's time
+- Quiet moves know about threats, evaluation scaled by material
+
+## 9.0 (9 December 2026)
+- Search rewritten from the ground up
+- The network is updated only when it is needed, AVX2 code
+- Several threads share one hash table
+
+## 8.0 (15 September 2026)
+- Lichess bot
+- Fixed mate scores and threads that played placeholder moves
+
+## 7.0 (9 September 2026)
+- First public version in Rust, native and in the browser
