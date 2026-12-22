@@ -68,8 +68,8 @@ params! {
     ASP_STABLE = 0, 0, 80;
     EVALDIFF_NEW = 0, 0, 1;
     CONT_DIM = 0, 0, 2;
-    LMP_HIST = 0, 0, 20000;
-    SING_PV = 0, 0, 300;
+    LMP_HIST = 4000, 0, 20000;
+    SING_PV = 60, 0, 300;
     CUT_EXT = 0, 0, 1;
     FIRST_RED = 0, 0, 1200;
     BONUS_N = 0, 0, 64;
@@ -101,7 +101,7 @@ params! {
     MAIN_W = 16, 0, 64;
     THEIR_HANG = 80, 0, 300;
     ORD_SEE = 0, 0, 40000;
-    FUT_FLAT = 0, 0, 1;
+    FUT_FLAT = 1, 0, 1;
     FUTF_BASE = 130, 0, 300;
     FUTF_MUL = 12, 0, 80;
     LMP_EVAL = 0, 0, 400;
@@ -127,7 +127,7 @@ params! {
     QS_SEE = 0, 0, 200;
     HIST_KEEP = 100, 32, 128;
     LMR_CHECK = 1, 0, 1;
-    LMR_FINE = 0, 0, 1;
+    LMR_FINE = 1, 0, 1;
     LMR_FINE_OFF = 0, -256, 256;
     RE_SKIP = 1, 0, 1;
     TT_FIRST = 1, 0, 1;
@@ -187,7 +187,7 @@ params! {
     RAZOR_MARGIN = 232, 100, 500;
     NMP_BASE = 5, 2, 6;
     NMP_DEPTH_DIV = 3, 2, 5;
-    NMP_EVAL_DIV = 157, 100, 400;
+    NMP_EVAL_DIV = 200, 100, 400;
     NMP_MARGIN_MUL = 25, 5, 40;
     NMP_MARGIN_BASE = 115, 50, 300;
     LMP_BASE = 4, 1, 6;
@@ -292,7 +292,7 @@ params! {
     LMR_ALL = 74, 0, 512;
     POST_LMR_HIST = 369, 0, 2000;
     QS_HIST = 24, 0, 400;
-    LOW_PLY_W = 1, 0, 48;
+    LOW_PLY_W = 10, 0, 48;
     TM_BMC = 0, 0, 150;
     TM_EFFORT = 0, 0, 1;
     TM_FIT = 0, 0, 1;
