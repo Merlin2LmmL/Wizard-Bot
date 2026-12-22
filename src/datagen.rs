@@ -10,7 +10,7 @@ use crate::movegen::{generate_legal_moves, is_in_check};
 use crate::nnue::features::{append_active_indices, ActiveIndices};
 use crate::nnue::position::{BLACK, WHITE};
 use crate::position::*;
-use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN};
+use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HARD_DEADLINE_BITS, MAX_DEPTH, NODE_LIMIT};
 use std::io::Write;
 use std::sync::atomic::Ordering;
 
@@ -49,10 +49,19 @@ fn insufficient_material(pos: &Position) -> bool {
     crate::search::is_insufficient_material(pos)
 }
 
-/// Plays `games` games at a fixed depth and appends every quiet position to `out`.
+/// Plays `games` games at a fixed depth (from 1000 up: that many nodes per
+/// move) and appends every quiet position to `out`.
 /// Returns the number of positions written.
 pub fn generate<W: Write>(games: usize, depth: i32, seed: u64, out: &mut W) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    // no clock: the default deadline of 0 would end every search at once
+    HARD_DEADLINE_BITS.store(f64::MAX.to_bits(), Ordering::SeqCst);
+    let depth = if depth >= 1000 {
+        NODE_LIMIT.store(depth as u64, Ordering::SeqCst);
+        MAX_DEPTH
+    } else {
+        depth
+    };
     let mut written = 0;
     let mut state = SearchState::new();
     for _ in 0..games {
