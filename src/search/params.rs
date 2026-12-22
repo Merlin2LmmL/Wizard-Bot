@@ -62,6 +62,20 @@ use kind::params;
 pub use kind::Param;
 
 params! {
+    CUT_EXT = 0, 0, 1;
+    FIRST_RED = 0, 0, 1200;
+    BONUS_N = 0, 0, 64;
+    MALUS_DECAY = 0, 0, 64;
+    PRIOR_CAPT = 0, 0, 3000;
+    CHECK_CONT = 0, 0, 1;
+    ASP_KEEP = 0, 0, 1;
+    ASP_AVG = 0, 0, 1;
+    TIE = 0, 0, 1;
+    SHUFFLE = 0, 0, 1;
+    QS_SEEALPHA = 0, 0, 1;
+    CAP_LMR = 0, 0, 400;
+    LMR_WINDOW = 0, 0, 600;
+    TTPV_MORE = 0, 0, 600;
     Q_BONUS_MUL = 0, 0, 1000;
     Q_BONUS_MAX = 2000, 200, 6000;
     RATE_MAIN = 16, 2, 80;

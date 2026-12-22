@@ -1,6 +1,6 @@
 use super::helpers::{draw_score, score_from_tt, score_to_tt, upcoming_repetition};
 use super::ordering::{piece_to, prev_moves, quiet_threats, LastMoves, MovePicker, PREV_PLIES};
-use super::params::{QS_CONT, QS_SEE, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
+use super::params::{QS_CONT, QS_SEE, QS_SEEALPHA, S19_QSCYCLE, S_EVASIONS, S_QSCHECKS, QS_BLEND, QS_CAPFUT, QS_FUT, QS_HIST, QS_LMP};
 use super::thread_state::SearchState;
 use super::tt::Bound;
 use super::{static_eval, MAX_PLY};
@@ -128,6 +128,10 @@ fn search(pos: &mut Position, state: &mut SearchState, mut alpha: i32, beta: i32
                         }
                     }
                 }
+            }
+            if QS_SEEALPHA.get() != 0 && !m.flag().is_promotion() && alpha > futility_base && !see_ge(pos, m, alpha - futility_base) {
+                best = best.max(futility_base.min(alpha));
+                continue;
             }
             if !m.flag().is_promotion() && futility_base <= alpha && !see_ge(pos, m, 1) {
                 best = best.max(futility_base);

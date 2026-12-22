@@ -233,6 +233,10 @@ impl History {
         apply(&mut self.capture[piece_to(pos, m)][m.captured() as usize], bonus);
     }
 
+    pub(crate) fn update_capture_at(&mut self, pt: usize, captured: PieceType, bonus: i32) {
+        apply(&mut self.capture[pt][captured as usize], bonus);
+    }
+
     pub(crate) fn counter(&self, prev: Option<usize>) -> Move {
         prev.map_or(Move::NULL, |p| self.counter[p])
     }

@@ -44,6 +44,8 @@ pub struct ThreadLocalSearch {
     pub root_best: Move,
     pub root_score: i32,
     pub root_depth: i32,
+    /// Width of the root's aspiration window.
+    pub root_window: i32,
     /// Side to move at the root (0/1), for contempt.
     pub root_stm: usize,
     /// Nodes spent on the current best root move, for time management.
@@ -78,6 +80,7 @@ impl ThreadLocalSearch {
             root_best: Move::NULL,
             root_score: 0,
             root_depth: 0,
+            root_window: 1,
             root_stm: 0,
             best_effort: 0,
             root_nodes: Vec::new(),

@@ -14,6 +14,16 @@ const MATE_BOUND: i32 = MATE_SCORE - 1000;
 /// Static eval of a node in check.
 const NO_EVAL: i32 = i32::MIN;
 
+/// Is `m` one more step of a piece that only goes back and forth?
+fn shuffling(pos: &Position, state: &SearchState, m: Move, ply: usize) -> bool {
+    if m.flag().is_capture() || pos.halfmove_clock < 10 || ply < 20 {
+        return false;
+    }
+    let (two, four) = (state.local.stack[ply - 2], state.local.stack[ply - 4]);
+    let to = |f: &super::thread_state::Frame| f.piece_to.map_or(64, |p| (p % 64) as u8);
+    m.from_sq() == to(&two) && !two.last_move.is_null() && two.last_move.from_sq() == to(&four)
+}
+
 fn history_bonus(depth: i32) -> i32 {
     (HIST_BONUS_MUL.get() * depth - HIST_BONUS_SUB.get()).min(HIST_BONUS_MAX.get())
 }
@@ -466,7 +476,10 @@ pub(crate) fn negamax(
         return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
     }
 
-    let prev = prev_moves(&state.local.stack, ply);
+    let mut prev = prev_moves(&state.local.stack, ply);
+    if in_check && CHECK_CONT.get() != 0 {
+        prev[2..].fill(None);
+    }
     let killers = state.local.stack[ply].killers;
     // with few moves to choose from each one deserves a closer look
     let few_moves = (30 - list.count as i32).max(0) * LMR_FEW.get();
@@ -593,6 +606,7 @@ pub(crate) fn negamax(
         let mut extension = 0;
         if !root && (ply as i32) < 2 * state.local.root_depth {
             if !singular_search
+                && !(SHUFFLE.get() != 0 && shuffling(pos, state, m, ply))
                 && depth >= if X_SING.get() != 0 { SING_MIN_DEPTH.get() } else { 7 }
                 && m.0 as u16 == tt_move
                 && tt.map_or(false, |e| e.depth >= depth - 3 && e.bound != Bound::Upper)
@@ -758,6 +772,15 @@ pub(crate) fn negamax(
                     if cut_node && tt_move == 0 {
                         f += LMR_CUT_NOTT.get();
                     }
+                    if !is_quiet {
+                        f -= piece_value(m.captured()) * CAP_LMR.get() / 1000;
+                    }
+                    if is_pv && LMR_WINDOW.get() != 0 {
+                        f -= LMR_WINDOW.get() * (beta - alpha).min(state.local.root_window) / state.local.root_window.max(1);
+                    }
+                    if tt_pv && TTPV_MORE.get() != 0 {
+                        f -= TTPV_MORE.get() * ((tt_score > alpha && tt.is_some()) as i32 + tt.map_or(false, |e| e.depth >= depth) as i32) / 2;
+                    }
                     if is_quiet && !in_check {
                         f += LMR_ALPHA_EVAL.get() * (alpha - eval).clamp(-64, 96) / 16;
                     }
@@ -788,6 +811,10 @@ pub(crate) fn negamax(
                 r = r.clamp(floor, (new_depth - 1).max(0));
             }
             state.local.stack[ply].reduction = r;
+            // the first move of a cut node without a TT move is a guess
+            if FIRST_RED.get() != 0 && move_count == 1 && !is_pv && cut_node && tt_move == 0 && new_depth > 2 && is_quiet && history < FIRST_RED.get() * 10 {
+                new_depth -= 1;
+            }
             let child_cut = match CUT_FIX.get() {
                 0 => true,
                 1 => !cut_node,
@@ -840,9 +867,12 @@ pub(crate) fn negamax(
             state.local.best_effort = state.local.nodes - nodes_before;
         }
 
-        if score > best {
+        // now and then let an equal move take over, so ties don't always go
+        // to whatever happened to be searched first
+        let tie = TIE.get() != 0 && score == best && ply as i32 + 2 >= state.local.root_depth && state.local.nodes & 14 == 0 && score.abs() < MATE_BOUND;
+        if score > best || tie {
             best = score;
-            if score > alpha {
+            if score + tie as i32 > alpha {
                 best_move = m;
                 alpha = score;
                 if is_pv {
@@ -859,7 +889,7 @@ pub(crate) fn negamax(
                     state.local.root_score = score;
                 }
                 if score >= beta {
-                    state.local.stack[ply].cutoffs += 1;
+                    state.local.stack[ply].cutoffs += (CUT_EXT.get() == 0 || is_pv || extension < 2) as i32;
                     break;
                 }
             }
@@ -911,9 +941,13 @@ pub(crate) fn negamax(
             }
             state.local.history.set_counter(prev[0], best_move);
             let (bonus, malus) = if quiet_bonus != 0 { (quiet_bonus, quiet_malus) } else { (bonus, malus) };
+            // refuting after many tries says more than doing so at once
+            let bonus = bonus + bonus * (n_quiets + n_captures) as i32 * BONUS_N.get() / 1024;
             state.local.history.update_quiet(pos, best_move, prev, threats, bonus);
+            let mut fading = malus;
             for &q in &quiets[..n_quiets] {
-                state.local.history.update_quiet(pos, q, prev, threats, -malus);
+                state.local.history.update_quiet(pos, q, prev, threats, -fading);
+                fading -= fading * MALUS_DECAY.get() / 256;
             }
             if LOW_PLY_W.get() != 0 && ply < LOW_PLIES {
                 state.local.history.update_low_ply(ply, best_move, bonus);
@@ -947,6 +981,15 @@ pub(crate) fn negamax(
             if let Some(pt) = before.piece_to.filter(|_| PRIOR_CONT.get() != 0) {
                 let prev = prev_moves(&state.local.stack, ply - 1);
                 state.local.history.update_continuation(prev, pt, history_bonus(depth) * PRIOR_CONT.get() / 16);
+            }
+        }
+    }
+
+    // the same for a capture that led to a fail low
+    if PRIOR_CAPT.get() != 0 && best <= orig_alpha && ply >= 1 && !singular_search {
+        if let Some(u) = pos.undo_stack.last().filter(|u| u.captured != PieceType::None) {
+            if let Some(pt) = state.local.stack[ply - 1].piece_to {
+                state.local.history.update_capture_at(pt, u.captured, PRIOR_CAPT.get());
             }
         }
     }

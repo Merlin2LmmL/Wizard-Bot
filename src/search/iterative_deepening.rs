@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
-use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_EFFORT, TM_FIT, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
+use super::params::*;
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_DEPTH, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -93,7 +93,7 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         return best_move;
     }
 
-    let mut score = 0;
+    let mut score: i32 = 0;
     let mut stable = 0;
     // root best-move changes, halved every iteration
     let mut changes = 0.0;
@@ -119,8 +119,10 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         }
 
         let mut delta = super::params::ASP_DELTA.get();
+        // centre on the running average rather than on the last score alone
+        let centre = if ASP_AVG.get() != 0 && score.abs() < 2000 { (score + average) / 2 } else { score };
         let (mut alpha, mut beta) = if depth >= 5 {
-            ((score - delta).max(-MATE_SCORE), (score + delta).min(MATE_SCORE))
+            ((centre - delta).max(-MATE_SCORE), (centre + delta).min(MATE_SCORE))
         } else {
             (-MATE_SCORE, MATE_SCORE)
         };
@@ -128,15 +130,19 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
         let mut fail_high_red = 0;
         let result = loop {
             state.local.root_best = Move::NULL;
+            state.local.root_window = beta - alpha;
             let result = negamax(pos, state, (depth - fail_high_red).max(1), alpha, beta, 0, false, Move::NULL);
             if state.local.stopped {
                 break result;
             }
             if result <= alpha {
-                beta = (alpha + beta) / 2;
+                beta = if ASP_KEEP.get() != 0 { alpha } else { (alpha + beta) / 2 };
                 alpha = (result - delta).max(-MATE_SCORE);
                 fail_high_red = 0;
             } else if result >= beta {
+                if ASP_KEEP.get() != 0 {
+                    alpha = alpha.max(beta - delta);
+                }
                 beta = (result + delta).min(MATE_SCORE);
                 best_move = state.local.root_best;
                 if result.abs() < MATE_SCORE - 1000 {
