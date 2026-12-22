@@ -41,25 +41,25 @@ impl Param {
 }
 
 params! {
-    ASP = 30;
+    ASP = 18;
     IIR_DEPTH = 4;
     RFP_DEPTH = 6;
-    RFP_MUL = 80;
-    RFP_IMPR = 60;
-    RAZOR = 220;
+    RFP_MUL = 85;
+    RFP_IMPR = 47;
+    RAZOR = 248;
     NMP_BASE = 3;
     NMP_DIV = 3;
-    NMP_EVAL = 200;
-    LMP_BASE = 4;
+    NMP_EVAL = 202;
+    LMP_BASE = 3;
     LMP_DEPTH = 6;
-    FUT_BASE = 100;
-    FUT_MUL = 90;
-    LMR_BASE = 60;
-    LMR_DIV = 230;
-    LMR_HIST = 6000;
-    HIST_MUL = 150;
-    HIST_MAX = 1500;
-    QS_MARGIN = 200;
-    QS_CHECKS = 4;
+    FUT_BASE = 87;
+    FUT_MUL = 87;
+    LMR_BASE = 64;
+    LMR_DIV = 237;
+    LMR_HIST = 5883;
+    HIST_MUL = 143;
+    HIST_MAX = 1536;
+    QS_MARGIN = 207;
+    QS_CHECKS = 3;
     BAD_CAP = 1;
 }
