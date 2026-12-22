@@ -5,7 +5,8 @@ use crate::board::*;
 use crate::movegen::{attacked, gave_check, left_in_check, pseudo_moves};
 use crate::params::*;
 
-const MAX_PLY: usize = 32;
+/// Every ply takes about 240 bytes of the 10 KB stack in ffi.rs.
+const MAX_PLY: usize = 28;
 const MOVE_STACK: usize = 1024;
 const MAX_KEYS: usize = 128 + MAX_PLY;
 const MATE: i32 = 30_000;
