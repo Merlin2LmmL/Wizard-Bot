@@ -10,3 +10,4 @@
 *.rlib
 Reckless/
 /Reckless/repo
+__pycache__/
