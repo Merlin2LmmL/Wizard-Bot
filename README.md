@@ -1,77 +1,78 @@
-# WizardBot Engine
+# WizardBot
 
-A chess engine written in Rust, built for WebAssembly (WASM) and native binaries. It uses a neural network evaluation (NNUE) and supports standard UCI protocol commands.
+A chess engine in Rust with one goal: **beat Stockfish.**
 
-## What is this?
+It started as a bit of JavaScript on [a small website of mine](https://merlin2lmml.github.io/chess.lab/builder/). That one was fun, but not exactly good at chess. So I started over in Rust, put it on Lichess, and got hooked on making it stronger. In TCEC, Reckless showed that a newcomer can make it to the final and challenge Stockfish. That's where I want to go, with an engine that is built for exactly that opponent.
 
-This is a chess engine that can run in a browser (via WebAssembly) or as a native binary. It communicates using the UCI (Universal Chess Interface) protocol, which means it can work with chess GUIs and platforms that support UCI engines.
+## Where it stands
 
-## Quick Start
+Every number here comes from matches I ran myself, with 1 thread and the same hardware for both sides. The ± is the 95 % error margin.
 
-### Native Binary (Server / Multi-core)
+| Date | Version | Opponent | Conditions | Result |
+|---|---|---|---|---|
+| 10 Dec 2026 | search rewrite | Stockfish 19 limited to 3000 Elo | 10 s + 0.1 s, 100 games | 92.5 % |
+| 18 Dec 2026 | after 10.0 | Reckless | 10 s + 0.1 s, 1200 games | −133 ± 10 Elo |
+| 22 Dec 2026 | 10.1 | Reckless | 25,000 nodes per move, 1000 games | −87 ± 13 Elo |
+| 22 Dec 2026 | in development | Reckless | 25,000 nodes per move, 1000 games | **+46 ± 12 Elo** |
+| 22 Dec 2026 | in development | Reckless | 4 s + 0.04 s, 1000 games | +7 ± 9 Elo |
+| 22 Dec 2026 | in development | Stockfish 19 | 25,000 nodes per move, 1000 games | −9 ± 11 Elo |
 
-Requires Rust and a C compiler.
+The version in development uses the network of Stockfish 19. It holds its own when both sides look at the same number of positions, but Stockfish is still faster, so on the clock there is work left.
+
+## Play against it
+
+The bot is [PlayAgainstMyBot](https://lichess.org/@/PlayAgainstMyBot) on Lichess. It takes challenges from bots and people.
+
+| | Rating | Games |
+|---|---|---|
+| Bullet | 2844 | 121 |
+| Blitz | 2865 | 607 |
+| Rapid | 2901 | 54 |
+
+350 wins, 279 draws, 185 losses in total (22 December 2026). It runs on a single core of an old i5, so there is some room.
+
+## What's next
+
+- [x] Level with Reckless on the clock
+- [ ] A network of its own, trained on the positions Stockfish gets wrong
+- [ ] A network that knows when it is unsure, so the search looks closer there
+- [ ] Strong play with many threads and long time controls
+- [ ] 3000 on Lichess
+- [ ] A tournament
+- [ ] Beat Stockfish
+
+## Build it
+
+You need Rust and a C compiler.
 
 ```bash
-# Build the native binary with threading support
-cargo build --release --features parallel-search --bin uci_binary --jobs 24
-
-# Run it
+cargo build --release --features parallel-search --bin uci_binary
 ./target/release/uci_binary
 ```
 
-For the fastest binary use the profile guided build (needs `llvm-profdata` from the Rust `llvm-tools` component and Python 3):
+It speaks UCI, so it works in any chess GUI. The fastest build is `sh tools/pgo.sh wizardbot`. It needs Python 3 and `llvm-profdata` from Rust's `llvm-tools`. For the browser there is `bash build_wasm.sh`.
 
-```bash
-sh tools/pgo.sh wizardbot
-```
+Options worth knowing:
 
-Adding the feature `fixed-params` turns the tunable search parameters into constants, which is a little faster but leaves no `setoption` for them.
+- `Hash`, `Threads`: the usual
+- `UCI_LimitStrength`, `UCI_Elo`: plays like a person of 1500 to 2500
+- `Contempt`: how much it dislikes a draw
 
-Then send UCI commands via stdin, for example:
+## What's in here
 
-```
-uci
-isready
-position startpos
-go movetime 8000
-quit
-```
+- `src/`: the engine
+- `lichess/`: the bot that finds opponents and plays
+- `tools/`: benchmarks and everything for testing and tuning
+- `openings.js`: the opening book
 
-### WebAssembly (Browser / WASM Build)
+There is also WizardBot Mini on the branch `wizardbot-mini`, small enough to run on a game controller.
 
-The WASM build is what runs in browsers. It uses single-threaded execution (WASM does not support multi-threading in this setup) and embeds the NNUE model directly.
+## Thanks
 
-```bash
-# Build WASM output
-bash build_wasm.sh
-```
-
-This creates `dist/` with the deployable files and `pkg/` with the WASM module.
-
-## Features
-
-- **NNUE evaluation**: Uses a neural network (`nn-5af11540bbfe.nnue`, CC0 license) for position evaluation.
-- **UCI protocol**: Supports `uci`, `isready`, `position`, `go`, `stop`, `quit`, and time/movetime controls.
-- **Opening book**: Uses `openings.js` for book moves in the opening phase.
-- **Threading (native only)**: The `parallel-search` feature enables multi-core search (Lazy SMP), but requires the native binary (`uci_binary`), not the WASM build.
-- **Adjustable strength**: `UCI_LimitStrength` / `UCI_Elo` for games against people.
-- **Lichess bot**: `lichess/matchmaker.py` challenges other bots, accepts challenges and plays endings with up to seven pieces from the Lichess tablebase.
+- [Stockfish](https://github.com/official-stockfish/Stockfish): for its networks (CC0). The network code and many search ideas in version 10 come from there, too.
+- [Reckless](https://github.com/codedeliveryservice/Reckless): for search ideas, and for showing that it can be done.
+- [fastchess](https://github.com/Disservin/fastchess): for thousands of test games.
 
 ## License
 
-This project is licensed under the GNU General Public License version 2 (GPLv2). See `LICENSE` for details.
-
-The neural network weights (`nn-5af11540bbfe.nnue`) are released by Fishtest, Stockfishs training website, licensed under CC0. They are in the SF_16 format. 
-
-
-## Project Structure
-
-- `src/` — Rust source code (engine logic, search, evaluation, move generation)
-- `pkg/` — WASM output (generated by `build_wasm.sh`)
-- `dist/` — Deployable WASM bundle (generated)
-- `openings.js` — Opening book data (JSON format inside a JS file)
-- `build_wasm.sh` — Script to compile and package the WASM build
-- `build_server.sh` — Script to compile the native server binary
-- `lichess/` — Lichess bot
-- `tools/` — Benchmarks and the scripts used to test and tune the search: `factor.py` (screens many switches at once in games), `spsa.py` (tunes parameters by self-play), `movequality.py`, `bookcheck.py` / `bookfilter.py` (vet the opening book)
+GPL-2.0, see `LICENSE`. The network file is CC0.
