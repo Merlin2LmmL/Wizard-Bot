@@ -37,13 +37,13 @@ def report(rows):
         beta = X.T @ y / len(rows)
         cov = np.full(K, per)
     else:
-        inv = np.linalg.inv(X.T @ X)
+        inv = np.linalg.pinv(X.T @ X)
         beta = inv @ X.T @ y
         cov = np.diag(inv) * len(rows) * per
     k = 400 / math.log(10) * 4
     lines = ['%d matches, %d games' % (len(rows), games)]
     for i in np.argsort(-beta):
-        lines.append('%-14s %+6.1f +- %.1f' % (names[i], beta[i] * k, 1.96 * math.sqrt(cov[i]) * k))
+        lines.append('%-14s %+6.1f +- %.1f' % (names[i], beta[i] * k, 1.96 * math.sqrt(max(cov[i], 0)) * k))
     open(out.replace('.results', '.txt'), 'w').write('\n'.join(lines) + '\n')
 
 

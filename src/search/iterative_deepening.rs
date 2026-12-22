@@ -1,6 +1,6 @@
 use super::negamax::negamax;
 use super::thread_state::{SearchLimits, SearchState, ThreadLocalSearch};
-use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_EFFORT, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
+use super::params::{TM_EVEN, OPTIMISM, TM_BMC, TM_EFFORT, TM_FIT, TM_NODE_BASE, TM_NODE_MAX, TM_NODE_MIN, TM_NODE_MUL, TM_TREND};
 use super::{now_ms, CLOCK_START_BITS, GO_TOKEN, MAX_DEPTH, SOFT_DEADLINE_BITS, STOP_FLAG};
 use crate::eval::MATE_SCORE;
 use crate::movegen::generate_legal_moves;
@@ -218,7 +218,19 @@ fn deepen<F: FnMut(&str)>(pos: &mut Position, state: &mut SearchState, max_depth
             } else {
                 1.0
             };
-            let scale = stability * falling * node_scale * instability * even.clamp(0.7, 1.4);
+            let mut scale = stability * falling * node_scale * instability * even.clamp(0.7, 1.4);
+            if TM_FIT.get() != 0 {
+                // Fitted to 8000 positions so that the moves played give away as
+                // little winning chance as possible for the same average time:
+                // move quickly once the best move has settled, and spend what
+                // that saves where it hasn't.
+                let stability = (0.65 - 0.1 * stable.min(7) as f64).max(0.1);
+                let since_last_move = (state.local.prev_score - score).clamp(-300, 300);
+                let falling = (1.0 + 0.0058 * (score_drop.clamp(-300, 300) + 2 * since_last_move) as f64).clamp(0.49, 1.32);
+                let node_scale = (1.78 - effort).clamp(0.6, 1.1);
+                let even = (1.0 + 0.64 * (1.0 - (score.abs() as f64 / 150.0).min(2.0))).clamp(0.7, 1.4);
+                scale = stability * falling * node_scale * even;
+            }
             if now_ms() - clock_start >= (soft - clock_start) * scale {
                 break;
             }

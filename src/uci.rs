@@ -322,7 +322,7 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         // Leave a safety margin for GUI/pipe latency and never plan to use
         // more than a fraction of the clock, so low-time moves can't flag.
         const OVERHEAD_MS: f64 = 30.0;
-        use crate::search::params::{TM_HARD, TM_INC, TM_LAT, TM_MOVES, TM_MOVES0, TM_OPP, TM_RAMP, TM_SOFT};
+        use crate::search::params::{TM_FIT, TM_HARD, TM_INC, TM_LAT, TM_MOVES, TM_MOVES0, TM_OPP, TM_RAMP, TM_SOFT};
         // Without an increment the clock only shrinks, so plan for a longer
         // game, and keep back what every move costs in transmission delay.
         let planned = if inc > 0.0 { TM_MOVES.get() } else { TM_MOVES0.get() } as f64;
@@ -339,11 +339,13 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
             }
         }
         base += inc * TM_INC.get() as f64 / 100.0;
-        let hard = (base * TM_HARD.get() as f64 / 100.0).min(time_left * 0.45) - OVERHEAD_MS;
+        // the fitted rule stops well before its soft limit most of the time
+        let (soft_factor, hard_factor) = if TM_FIT.get() != 0 { (2.6, 1.3) } else { (1.0, 1.0) };
+        let hard = (base * TM_HARD.get() as f64 / 100.0 * hard_factor).min(time_left * 0.45) - OVERHEAD_MS;
         let hard = hard.max(5.0).min(HARD_CAP_MS);
         // Normally stop around here; the search stretches or shrinks this
         // depending on how settled the best move is.
-        let mut soft = base * TM_SOFT.get() as f64 / 100.0;
+        let mut soft = base * TM_SOFT.get() as f64 / 100.0 * soft_factor;
         if TM_RAMP.get() != 0 {
             // Save clock in the opening, where a deeper search changes the
             // move less often; what is saved gets spent later through the
