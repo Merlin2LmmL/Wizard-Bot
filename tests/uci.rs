@@ -99,7 +99,7 @@ fn number_after(lines: &[String], key: &str) -> i64 {
 fn introduces_itself() {
     let lines = Engine::start().ask("uci", "uciok");
     for line in [
-        "id name WizardBot 11",
+        "id name WizardBot 11.1",
         "id author Merlin2LmmL",
         "option name Threads type spin default 1 min 0 max 512",
         "option name Move Overhead type spin default 20 min 0 max 5000",

@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "wizardbot_engine"
-version = "11.0.0"
+version = "11.1.0"
 dependencies = [
  "console_error_panic_hook",
  "getrandom",

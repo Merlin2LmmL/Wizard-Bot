@@ -76,20 +76,19 @@ impl Changes {
         changes
     }
 
-    /// The rows that change for one side.
+}
+
+impl Rows {
+    /// Those that change for one side.
     #[inline(always)]
-    fn rows(&self, net: &Network, view: View) -> Rows {
-        let mut rows = Rows { put: Stack::new(), take: Stack::new() };
-        for (list, pieces) in [(&mut rows.put, &self.new), (&mut rows.take, &self.gone)] {
+    fn add_pieces(&mut self, net: &Network, view: View, changes: &Changes) {
+        for (list, pieces) in [(&mut self.put, &changes.new), (&mut self.take, &changes.gone)] {
             for &(piece, square) in pieces.as_slice() {
                 list.push(net.row(view, piece, square));
             }
         }
-        rows
     }
-}
 
-impl Rows {
     /// Those about pairs of pieces.
     #[inline(always)]
     fn add_relations(&mut self, net: &Network, view: View, relations: &Relations, before: &Board, after: &Board) {
@@ -233,7 +232,8 @@ impl Evaluator {
             let sums = &mut entry.sums[side];
             match (last, &changes) {
                 (Some(last), Some(changes)) if last.views[side] == view => {
-                    let mut rows = changes.rows(net, view);
+                    let mut rows = Rows { put: Stack::new(), take: Stack::new() };
+                    rows.add_pieces(net, view, changes);
                     if net.relations {
                         rows.add_relations(net, view, &relations, &last.board, &entry.board);
                     }
@@ -248,7 +248,8 @@ impl Evaluator {
                     }
                     let wing = (view.turn & 7 != 0) as usize;
                     let earlier = &mut self.earlier[(side * net.zone_count + view.zone as usize) * 2 + wing];
-                    let mut rows = Changes::between(&earlier.squares, &squares).rows(net, view);
+                    let mut rows = Rows { put: Stack::new(), take: Stack::new() };
+                    rows.add_pieces(net, view, &Changes::between(&earlier.squares, &squares));
                     if net.relations {
                         let mut relations = Relations::none();
                         relations.compare(&earlier.board, &entry.board);

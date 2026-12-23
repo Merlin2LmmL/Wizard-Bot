@@ -3,6 +3,7 @@
 use super::columns::*;
 use super::reader::Reader;
 use super::simd::*;
+use std::mem::MaybeUninit;
 
 /// The widest sums there is room for.
 pub const MAX_WIDTH: usize = 2048;
@@ -52,6 +53,24 @@ fn activate(sums: &Ints, out: &mut [u8]) {
     }
 }
 
+/// The places of the ones in a byte.
+static PLACES: [[u16; 8]; 256] = {
+    let mut table = [[0; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let (mut place, mut count) = (0, 0);
+        while place < 8 {
+            if byte >> place & 1 != 0 {
+                table[byte][count] = place as u16;
+                count += 1;
+            }
+            place += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
 impl Weights {
     fn read(file: &mut Reader, inputs: usize) -> Result<Weights, String> {
         let columns = read_columns(file, inputs)?;
@@ -72,8 +91,50 @@ impl Weights {
         Ok(Weights { columns, at_once })
     }
 
-    /// Adds the products with all inputs, which are 0 to 127, to `sums`. So many
-    /// of them are active that looking for the others takes longer.
+    /// Adds the products with all inputs, which are 0 to 127, to `sums`, but
+    /// leaves out groups of four that are all zero.
+    ///
+    /// SAFETY: there are four inputs for each column, aligned to 64 bytes.
+    #[inline(always)]
+    unsafe fn add_active_to(&self, sums: &mut [Vector; VECTORS], inputs: *const u8) {
+        // a list of them without a branch that depends on them
+        let mut active = MaybeUninit::<[u16; MAX_WIDTH / 4 + 8]>::uninit();
+        let list = active.as_mut_ptr() as *mut u16;
+        let mut count = 0;
+        for start in (0..self.columns.len()).step_by(16) {
+            let found = (0..16).step_by(SHORTS / 2).map(|i| nonzero_ints(load((inputs as *const i32).add(start + i))) << i).sum::<u32>();
+            for (start, found) in [(start, found & 255), (start + 8, found >> 8)] {
+                let places = PLACES.get_unchecked(found as usize);
+                (list.add(count) as *mut [u16; 8]).write_unaligned(places.map(|place| start as u16 + place));
+                count += found.count_ones() as usize;
+            }
+        }
+        let active = std::slice::from_raw_parts(list, count);
+        let column = |i: u16| (inputs.add(4 * i as usize), self.columns.get_unchecked(i as usize));
+        // two at once save half of one of the two multiplications
+        if self.at_once < 2 || cfg!(target_feature = "avx512vnni") {
+            for &i in active {
+                let (inputs, column) = column(i);
+                add_column(sums, inputs, column);
+            }
+            return;
+        }
+        let pairs = active.chunks_exact(2);
+        if let &[i] = pairs.remainder() {
+            let (inputs, column) = column(i);
+            add_column(sums, inputs, column);
+        }
+        for pair in pairs {
+            let [(a, first), (b, second)] = [column(pair[0]), column(pair[1])];
+            let (a, b) = (all_ints((a as *const i32).read()), all_ints((b as *const i32).read()));
+            for (i, sum) in sums.iter_mut().enumerate() {
+                let products = |inputs, column: &Column| multiply_bytes(inputs, load(column.0.as_ptr().add(i * SHORTS / 2)));
+                *sum = add_short_pairs(*sum, add_shorts(products(a, first), products(b, second)));
+            }
+        }
+    }
+
+    /// Adds the products with all inputs, which are 0 to 127, to `sums`.
     ///
     /// SAFETY: there are four inputs for each column.
     #[inline(always)]
@@ -129,13 +190,14 @@ impl Layers {
     /// `width` is the one the layers were read with.
     #[inline(always)]
     pub unsafe fn run(&self, sums: [*const i16; 2], width: usize) -> [i32; OUTPUTS] {
-        let mut x = Bytes([0; MAX_WIDTH]);
-        let inputs = x.0.as_mut_ptr();
+        // pair_up fills in what is used of it
+        let mut x = MaybeUninit::<Bytes<MAX_WIDTH>>::uninit();
+        let inputs = x.as_mut_ptr() as *mut u8;
         pair_up(sums[0], width, inputs);
         pair_up(sums[1], width, inputs.add(width / 2));
 
         let mut hidden = load_ints(&self.first_bias);
-        self.first.add_to(&mut hidden, inputs);
+        self.first.add_active_to(&mut hidden, inputs);
         let mut a = Bytes([0; LAST]);
         activate(&store_ints(hidden), &mut a.0[..2 * HIDDEN]);
         let mut hidden = load_ints(&self.second_bias);

@@ -702,8 +702,17 @@ impl Worker {
                 + on_line as i32 * STAND_LINE()
                 + attacked * STAND_ATTACKED();
             let margin = stretched(margin, net_doubt, DOUBT_STAND());
-            if depth <= STAND_DEPTH() && guess - margin.max(0) >= beta && guess < MATE_BOUND {
-                return Self::settle(guess, beta);
+            if guess - margin.max(0) >= beta && guess < MATE_BOUND {
+                if depth <= STAND_DEPTH() {
+                    return Self::settle(guess, beta);
+                }
+                // with more depth at stake make sure that no capture spoils it
+                if depth <= STAND_DEPTH() + STAND_LOOK() {
+                    let score = self.captures::<false>(shared, ply, alpha, beta, true);
+                    if score >= beta {
+                        return score;
+                    }
+                }
             }
 
             // let the opponent move twice: if that is still good enough, a
@@ -792,7 +801,7 @@ impl Worker {
         let mut skip_quiets = false;
         let table_noisy = !table_move.is_null() && is_noisy(table_move);
         let deserved = if trend > 0 || in_check { 100 } else { 100 - SKIP_TREND() };
-        let limit = (SKIP_BASE() * 100 + SKIP_SLOPE() * depth * depth) * deserved / 10000;
+        let limit = stretched(SKIP_BASE() * 100 + SKIP_SLOPE() * depth * depth, net_doubt, DOUBT_SKIP()) * deserved / 10000;
         let mut raised = 0;
         // by how much the table move is better than all others, if that is known
         let mut singular_gap = 0;
@@ -826,6 +835,11 @@ impl Worker {
             r += self.plies[ply - 1].late * RED_LATE();
             r -= (net_doubt as i32 - USUAL as i32) * DOUBT_RED();
             r += (on_line && entry_bound == Bound::Upper && entry_score <= alpha) as i32 * RED_LINE_LOW();
+            r -= (on_line && entry_bound != Bound::None && entry_score > alpha) as i32 * RED_LINE_HIGH();
+            r -= (on_line && entry.as_ref().is_some_and(|e| e.bound != Bound::None && e.depth >= depth)) as i32 * RED_LINE_DEEP();
+            if RED_LOSES() != 0 && !noisy && count > 1 && depth > 2 {
+                r += !see_ge(&self.pos, m, 0) as i32 * RED_LOSES();
+            }
             if PV {
                 r -= RED_WINDOW() * (beta - alpha).min(self.window) / self.window;
             }
@@ -845,7 +859,9 @@ impl Worker {
                     if count > limit {
                         skip_quiets = true;
                     }
-                    let hope = self.plies[ply].eval + stretched(FUT_BASE() + FUT_SLOPE() * left, net_doubt, DOUBT_FUT()) + doubt * FUT_DOUBT() / 100 + odds * FUT_ODDS() / UNIT;
+                    let hope = self.plies[ply].eval + stretched(FUT_BASE() + FUT_SLOPE() * left, net_doubt, DOUBT_FUT()) + doubt * FUT_DOUBT() / 100 + odds * FUT_ODDS() / UNIT
+                        - count * FUT_COUNT()
+                        - (entry_bound == Bound::Upper) as i32 * FUT_KNOWN();
                     if !in_check && !check && left <= FUT_DEPTH() && hope <= alpha {
                         best = best.max(hope);
                         skip_quiets = true;
@@ -860,7 +876,7 @@ impl Worker {
                 } else if m != table_move {
                     if !in_check && !check && left <= 6 {
                         let value = first_step(m).0 * 328 / 100;
-                        let hope = self.plies[ply].eval + value + FUTC_BASE() + FUTC_SLOPE() * left;
+                        let hope = self.plies[ply].eval + value + stretched(FUTC_BASE() + FUTC_SLOPE() * left, net_doubt, DOUBT_FUTC());
                         if hope <= alpha {
                             best = best.max(hope);
                             continue;
@@ -877,7 +893,7 @@ impl Worker {
             if m == table_move && alone && depth >= SING_DEPTH() && ply < 2 * self.depth as usize + 2 {
                 let e = entry.as_ref().unwrap();
                 if e.depth >= depth - SING_TT() && matches!(e.bound, Bound::Lower | Bound::Exact) && entry_score.abs() < MATE_BOUND {
-                    let target = entry_score - (SING_MARGIN() + on_line as i32 * SING_LINE()) * depth / 8;
+                    let target = entry_score - stretched((SING_MARGIN() + on_line as i32 * SING_LINE()) * depth / 8, net_doubt, DOUBT_SING());
                     self.plies[ply].excluded = m;
                     let score = self.node::<false>(shared, ply, target - 1, target, (depth - 1) / 2, cut);
                     self.plies[ply].excluded = Move::NULL;
@@ -906,6 +922,9 @@ impl Worker {
                 extension = (self.plies[ply].eval <= alpha - SING_SHALLOW()) as i32;
             }
 
+            if EVADE_LONGER() != 0 && in_check && count == 1 && extension == 0 && !noisy && ply < 2 * self.depth as usize + 2 {
+                extension = 1;
+            }
             self.make(shared, ply, m, check);
             let full = depth - 1 + extension;
             let mut score = alpha;
@@ -925,7 +944,7 @@ impl Worker {
                 self.plies[ply].reduced = 0;
                 if score > alpha && reduced < full {
                     // by how much it was better says how much it deserves
-                    let again = full + (score > best + AGAIN_DEEPER()) as i32 - (score < best + AGAIN_SHALLOWER()) as i32;
+                    let again = full + (score > best + AGAIN_DEEPER()) as i32 + (AGAIN_FAR() < 5000 && score > best + AGAIN_FAR()) as i32 - (score < best + AGAIN_SHALLOWER()) as i32;
                     if again > reduced {
                         score = -self.node::<false>(shared, ply + 1, -alpha - 1, -alpha, again, !cut);
                         if LEARN_NOW() != 0 && !noisy && !self.stopped && (score <= alpha || score >= beta) {

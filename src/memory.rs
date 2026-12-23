@@ -31,12 +31,15 @@ pub fn big_table<T>(len: usize, fill: impl FnMut() -> T) -> Vec<T> {
     table
 }
 
-/// `[MaybeUninit::uninit(); N]`, except that the compiler turns that one into
-/// a memset.
+/// A value of which only what `set` writes means something. Made like this and
+/// not from its parts, because the compiler clears those first.
+///
+/// SAFETY: everything else in it has to be `MaybeUninit`.
 #[inline(always)]
-pub fn uninit_array<T, const N: usize>() -> [MaybeUninit<T>; N] {
-    // SAFETY: nothing is claimed about the entries.
-    unsafe { MaybeUninit::<[MaybeUninit<T>; N]>::uninit().assume_init() }
+pub unsafe fn partly<T>(set: impl FnOnce(*mut T)) -> T {
+    let mut value = MaybeUninit::uninit();
+    set(value.as_mut_ptr());
+    value.assume_init()
 }
 
 /// A list of at most `N` entries that lives on the stack.
@@ -48,7 +51,8 @@ pub struct Stack<T: Copy, const N: usize> {
 impl<T: Copy, const N: usize> Stack<T, N> {
     #[inline(always)]
     pub fn new() -> Self {
-        Stack { entries: uninit_array(), len: 0 }
+        // SAFETY: `len` says which entries mean something.
+        unsafe { partly(|list: *mut Self| (*list).len = 0) }
     }
     #[inline(always)]
     pub fn clear(&mut self) {

@@ -1,6 +1,12 @@
 # Changelog
 
-## 11 (23 December 2026)
+## 11.1 (23 December 2026)
+- About 60 Elo stronger than 11.0, still about 30 Elo behind 10.1
+- 24 % more positions per second: helper lists are no longer cleared for every evaluation, and the first layer leaves out inputs that are zero
+- Network trained on 24 instead of 3 billion positions
+- Search: less reduction where the hash table promises more, less hope for late quiet moves
+
+## 11.0 (23 December 2026)
 - First network of its own, trained with the code in `tools/net`. About 90 Elo weaker than 10.1, which plays with a network from Stockfish
 - The network says how sure it is, and the search prunes less where it isn't
 - New search, written as one system instead of piece by piece

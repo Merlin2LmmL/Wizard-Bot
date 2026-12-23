@@ -3,7 +3,7 @@
 
 use super::history::{Context, History, UNIT};
 use super::params::*;
-use crate::memory::uninit_array;
+use crate::memory::partly;
 use crate::movegen::*;
 use crate::position::*;
 use std::mem::MaybeUninit;
@@ -35,7 +35,13 @@ struct ScoredList {
 
 impl ScoredList {
     fn new() -> Self {
-        ScoredList { entries: uninit_array(), next: 0, len: 0 }
+        // SAFETY: `len` says which entries are there.
+        unsafe {
+            partly(|list: *mut Self| {
+                (*list).next = 0;
+                (*list).len = 0;
+            })
+        }
     }
 
     fn clear(&mut self) {

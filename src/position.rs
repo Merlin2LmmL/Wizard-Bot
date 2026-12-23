@@ -201,10 +201,8 @@ pub struct MoveList {
 impl MoveList {
     #[inline(always)]
     pub fn new() -> Self {
-        MoveList {
-            moves: crate::memory::uninit_array(),
-            count: 0,
-        }
+        // SAFETY: `count` says which moves are there.
+        unsafe { crate::memory::partly(|list: *mut Self| (*list).count = 0) }
     }
     #[inline(always)]
     pub fn push(&mut self, m: Move) {

@@ -26,7 +26,8 @@ Most engines try to be good against everyone. This one has a single opponent in 
 
 | Version | Date | Elo | What was new |
 |---|---|---:|---|
-| 11 | 23 Dec 2026 | 3550 | first network of its own, new search |
+| 11.1 | 23 Dec 2026 | 3600 | 24 % faster, network trained for longer |
+| 11.0 | 23 Dec 2026 | 3550 | first network of its own, new search |
 | 10.1 | 22 Dec 2026 | **3650** | faster network, screened search changes |
 | 10.0 | 17 Dec 2026 | 3500 | plays like a person on request |
 | 9.5 | 13 Dec 2026 | 3450 | tuned by self-play, thinks on the opponent's time |
@@ -38,20 +39,20 @@ Most engines try to be good against everyone. This one has a single opponent in 
 
 ```mermaid
 xychart-beta
-    x-axis ["1.0", "2.0", "7.0", "8.0", "9.0", "9.5", "10.0", "10.1", "11"]
+    x-axis ["1.0", "2.0", "7.0", "8.0", "9.0", "9.5", "10.0", "10.1", "11.0", "11.1"]
     y-axis "Elo" 1000 --> 4000
-    line [1400, 1400, 2600, 2450, 3300, 3450, 3500, 3650, 3550]
+    line [1400, 1400, 2600, 2450, 3300, 3450, 3500, 3650, 3550, 3600]
 ```
 
-Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`). Version 11 was measured against 10.1 instead: 91 ±17 Elo less in 400 games at 5+0.05.
+Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`). Version 11 was measured against 10.1 instead, in 400 games at 5+0.05 each: 11.0 has 91 ±17 Elo less, 11.1 has 29 ±18 less.
 
 **10.1 is still the strongest version.** It plays with a network made by the Stockfish project. Version 11 is the first one with a network trained here, and that one isn't as good yet.
 
 ## The plan
 
-**Version 11** has a new search and a network of its own: own shape, own training code, trained on one graphics card. Most of its three billion training positions were rated by Stockfish 19's network, the rest by WizardBot's search. It also says how sure it is, and the search looks closer where it isn't. [How it is trained](tools/net/README.md)
+**Version 11** has a new search and a network of its own: own shape, own training code, trained on one graphics card. It saw 24 billion training positions, some of them more than once. Most were rated by Stockfish 19's network, the rest by WizardBot's search. It also says how sure it is, and the search looks closer where it isn't. [How it is trained](tools/net/README.md)
 
-**Version 12** gets a network that has nothing to do with Stockfish any more. It starts with what the pieces are worth and learns from games against itself. That training is running.
+**Version 12** gets a network that has nothing to do with Stockfish any more. It starts with what the pieces are worth and learns from its own searches while it plays against itself. That training is running.
 
 **Then it's time for tournaments**, and for the opponent it was made for.
 

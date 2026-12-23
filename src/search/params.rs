@@ -97,6 +97,8 @@ params! {
         // with a quiet move in the table, and close to the expected line
         STAND_QUIET = 13, -200, 600;
         STAND_LINE = 8, -200, 600;
+        // so many plies deeper it still counts if the captures agree
+        STAND_LOOK = 0, 0, 16;
         STAND_ATTACKED = 0, 0, 300;
         LINE_STAYS = 0, 0, 1;
         // how far the doubt of our own network counts, in percent, and what it
@@ -109,6 +111,9 @@ params! {
         DOUBT_PROBE = 0, -200, 200;
         DOUBT_RAZOR = 0, -200, 200;
         DOUBT_RED = 0, -200, 600;
+        DOUBT_SING = 0, -200, 200;
+        DOUBT_SKIP = 0, -200, 200;
+        DOUBT_FUTC = 0, -200, 200;
         // from this doubt on, and this near to beta, the end of a line gets one
         // more ply
         DOUBT_LEAF = 8, 4, 8;
@@ -224,6 +229,11 @@ params! {
         RED_FIRST = 5504, 0, 8000;
         // once expected to matter, but the table says no move is good enough
         RED_LINE_LOW = -159, -1000, 4000;
+        // the same if the table promises more than alpha, or knows it that deep
+        RED_LINE_HIGH = 600, -1000, 4000;
+        RED_LINE_DEEP = 0, -1000, 4000;
+        // quiet moves that lose material
+        RED_LOSES = 0, 0, 4000;
         // how much of what rounding took off is made up for in the next node
         RED_CARRY = 526, 0, 1024;
         // by how late the moves on the way here came
@@ -238,6 +248,7 @@ params! {
         // a reduced search that beats the best score by more is repeated a ply
         // deeper, by less a ply shallower
         AGAIN_DEEPER = 92, 0, 2000;
+        AGAIN_FAR = 5000, 0, 5000;
         AGAIN_SHALLOWER = 14, 0, 200;
         // after a reduction of so many plies a node is searched deeper if the
         // evaluation gained this much for the opponent, shallower if it lost
@@ -252,10 +263,15 @@ params! {
         SKIP_TREND = 3, 0, 90;
         // nothing is pruned in check
         EVADE_ALL = 1, 0, 1;
+        // a quiet first move out of check gets one more ply
+        EVADE_LONGER = 0, 0, 1;
         FUT_DEPTH = 9, 0, 20;
         FUT_BASE = 3, 0, 1000;
         FUT_SLOPE = 80, 10, 600;
         FUT_DOUBT = 0, -200, 300;
+        // less hope for every move before, and if the table says it's no use
+        FUT_COUNT = 8, 0, 100;
+        FUT_KNOWN = 0, -200, 600;
         // for odds e times as high
         FUT_ODDS = 15, -100, 800;
         HIST_DEPTH = 4, 0, 12;

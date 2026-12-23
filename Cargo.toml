@@ -1,6 +1,6 @@
 [package]
 name = "wizardbot_engine"
-version = "11.0.0"
+version = "11.1.0"
 edition = "2021"
 authors = ["Merlin2LmmL"]
 description = "WizardBot chess engine - Rust/WASM"

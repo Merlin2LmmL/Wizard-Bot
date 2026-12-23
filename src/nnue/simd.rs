@@ -84,6 +84,11 @@ mod target {
     pub unsafe fn add_short_pairs(sum: Vector, shorts: Vector) -> Vector {
         _mm512_add_epi32(sum, _mm512_madd_epi16(shorts, _mm512_set1_epi16(1)))
     }
+    /// Which of the ints are not zero; they can't be negative.
+    #[inline(always)]
+    pub unsafe fn nonzero_ints(v: Vector) -> u32 {
+        _mm512_test_epi32_mask(v, v) as u32
+    }
     /// The bytes at `a` less those at `b` as two vectors of shorts. Both rows
     /// are in `ROW_ORDER` and count from -128.
     #[inline(always)]
@@ -169,6 +174,11 @@ mod target {
     #[inline(always)]
     pub unsafe fn add_short_pairs(sum: Vector, shorts: Vector) -> Vector {
         _mm256_add_epi32(sum, _mm256_madd_epi16(shorts, _mm256_set1_epi16(1)))
+    }
+    /// Which of the ints are not zero; they can't be negative.
+    #[inline(always)]
+    pub unsafe fn nonzero_ints(v: Vector) -> u32 {
+        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, _mm256_setzero_si256()))) as u32
     }
     /// The bytes at `a` less those at `b` as two vectors of shorts. Both rows
     /// are in `ROW_ORDER` and count from -128.
@@ -272,6 +282,11 @@ mod target {
     pub unsafe fn add_short_pairs(sum: Vector, shorts: Vector) -> Vector {
         let sum = ints(sum);
         transmute::<[i32; 4], Vector>(from_fn(|i| sum[i] + shorts.0[2 * i] as i32 + shorts.0[2 * i + 1] as i32))
+    }
+    /// Which of the ints are not zero; they can't be negative.
+    #[inline(always)]
+    pub unsafe fn nonzero_ints(v: Vector) -> u32 {
+        ints(v).iter().enumerate().map(|(i, &n)| ((n != 0) as u32) << i).sum()
     }
     /// The bytes at `a` less those at `b` as two vectors of shorts. Both rows
     /// are in `ROW_ORDER` and count from -128.

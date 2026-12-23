@@ -85,7 +85,7 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
 
     match cmd {
         "uci" => {
-            send("id name WizardBot 11");
+            send("id name WizardBot 11.1");
             send("id author Merlin2LmmL");
             send(&format!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}"));
             // 0 takes all cores

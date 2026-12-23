@@ -9,7 +9,7 @@ A training file is a row of 32 byte records: the position, a score, the static e
 - `cargo run --release --bin datagen` plays games of the engine against itself.
 - `cargo run --release --bin label` takes positions from such files and rates them with a search, or collects the positions inside the search tree.
 
-The network of version 11 learned from three billion positions rated by the network of Stockfish 19 (CC0), and then from another 150 million, a quarter of them from WizardBot's own search trees.
+The network of version 11.0 learned from three billion positions rated by the network of Stockfish 19 (CC0), and then from another 150 million, a quarter of them from WizardBot's own search trees. For version 11.1 it went on with three more rounds of seven billion.
 
 ## Training
 
