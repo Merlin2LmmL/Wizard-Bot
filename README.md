@@ -26,7 +26,7 @@ Most engines try to be good against everyone. This one has a single opponent in 
 
 | Version | Date | Elo | What was new |
 |---|---|---:|---|
-| 11 | in progress | 3700 | new search, bigger network |
+| 11 | 23 Dec 2026 | 3550 | first network of its own, new search |
 | 10.1 | 22 Dec 2026 | **3650** | faster network, screened search changes |
 | 10.0 | 17 Dec 2026 | 3500 | plays like a person on request |
 | 9.5 | 13 Dec 2026 | 3450 | tuned by self-play, thinks on the opponent's time |
@@ -40,16 +40,18 @@ Most engines try to be good against everyone. This one has a single opponent in 
 xychart-beta
     x-axis ["1.0", "2.0", "7.0", "8.0", "9.0", "9.5", "10.0", "10.1", "11"]
     y-axis "Elo" 1000 --> 4000
-    line [1400, 1400, 2600, 2450, 3300, 3450, 3500, 3650, 3700]
+    line [1400, 1400, 2600, 2450, 3300, 3450, 3500, 3650, 3550]
 ```
 
-Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`).
+Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`). Version 11 was measured against 10.1 instead: 91 ±17 Elo less in 400 games at 5+0.05.
+
+**10.1 is still the strongest version.** It plays with a network made by the Stockfish project. Version 11 is the first one with a network trained here, and that one isn't as good yet.
 
 ## The plan
 
-**Version 11** comes with a new search and a new network. In my tests it already scores more than half of the points against [Reckless](https://github.com/codedeliveryservice/Reckless), one of the strongest engines there is.
+**Version 11** has a new search and a network of its own: own shape, own training code, trained on one graphics card. Most of its three billion training positions were rated by Stockfish 19's network, the rest by WizardBot's search. It also says how sure it is, and the search looks closer where it isn't. [How it is trained](tools/net/README.md)
 
-**After that, WizardBot gets a network of its own.** It learns from games against Stockfish, above all from the positions Stockfish judged wrong. It also says how sure it is, so the search can look closer where it isn't.
+**Version 12** gets a network that has nothing to do with Stockfish any more. It starts with what the pieces are worth and learns from games against itself. That training is running.
 
 **Then it's time for tournaments**, and for the opponent it was made for.
 
@@ -69,10 +71,11 @@ cargo build --release --features parallel-search --bin uci_binary
 | `Threads` | number of CPU threads, 0 for all |
 | `UCI_LimitStrength`, `UCI_Elo` | plays like a person of 1500 to 2500 |
 | `Contempt` | how much it avoids a draw |
+| `EvalFile` | another network to play with |
 
 ## Thanks to
 
-[Stockfish](https://github.com/official-stockfish/Stockfish) for its networks (CC0) and for the network code and many search ideas in version 10, [Reckless](https://github.com/codedeliveryservice/Reckless) for more search ideas, and [fastchess](https://github.com/Disservin/fastchess) for running the test games.
+[Stockfish](https://github.com/official-stockfish/Stockfish) for its networks (CC0), which version 10 plays with and the network of version 11 learned from, for the idea of inputs about attacks and pawn pairs, and for the network code and many search ideas in version 10, [Reckless](https://github.com/codedeliveryservice/Reckless) for more search ideas, and [fastchess](https://github.com/Disservin/fastchess) for running the test games.
 
 ## License
 

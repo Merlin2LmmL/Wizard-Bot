@@ -1,10 +1,13 @@
 # Changelog
 
-## 11 (in progress)
+## 11 (23 December 2026)
+- First network of its own, trained with the code in `tools/net`. About 90 Elo weaker than 10.1, which plays with a network from Stockfish
+- The network says how sure it is, and the search prunes less where it isn't
 - New search, written as one system instead of piece by piece
-- Network with threats and pawn pairs as inputs, evaluated incrementally
+- New network code: only what changed is calculated again
 - New time management: looks at how settled the search is, and time spent pondering counts
-- Never flags in long games without increment, loads the network before the clock starts
+- `EvalFile` loads another network, `Move Overhead` keeps time for slow connections, `OwnBook` turns the opening book on (off by default)
+- One thread by default, set `Threads` for more
 
 ## 10.1 (22 December 2026)
 - Two rounds of search changes picked by large screening matches
