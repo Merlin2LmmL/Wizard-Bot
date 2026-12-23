@@ -60,7 +60,7 @@ Elo from matches against Stockfish 19 set to a fixed rating (`UCI_Elo`). Version
 Get the binary from the [latest release](https://github.com/Merlin2LmmL/Wizard-Bot/releases/latest) and add it to any chess program that supports UCI, or build it yourself with Rust:
 
 ```bash
-cargo build --release --features parallel-search --bin uci_binary
+cargo build --release --features parallel-search,fixed-params --bin uci_binary
 ```
 
 `sh tools/pgo.sh wizardbot` makes the fastest build for your machine, `bash build_wasm.sh` the one for the browser.
