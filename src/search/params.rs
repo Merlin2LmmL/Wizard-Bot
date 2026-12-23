@@ -1,310 +1,356 @@
-//! Search constants that can be changed at runtime with `setoption`, so
-//! they can be tuned by playing games instead of guessing.
+//! The numbers of the search and the time management. Each is a UCI option of
+//! the same name, so tools can tune it; the feature `fixed-params` turns those
+//! of the search into constants.
 
-#[cfg(not(feature = "fixed-params"))]
-mod kind {
-    use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-    pub struct Param(AtomicI32);
-
-    impl Param {
-        pub const fn new(value: i32) -> Self {
-            Param(AtomicI32::new(value))
-        }
-        #[inline(always)]
-        pub fn get(&self) -> i32 {
-            self.0.load(Ordering::Relaxed)
-        }
-        pub fn set(&self, value: i32) {
-            self.0.store(value, Ordering::Relaxed);
-        }
-    }
-
-    macro_rules! params {
-        ($($name:ident = $default:expr, $min:expr, $max:expr;)*) => {
-            $(pub static $name: Param = Param::new($default);)*
-
-            /// name, parameter, default, min, max
-            pub static ALL: &[(&str, &Param, i32, i32, i32)] = &[$((stringify!($name), &$name, $default, $min, $max),)*];
-        };
-    }
-    pub(super) use params;
+pub struct Param {
+    pub name: &'static str,
+    pub default: i32,
+    pub min: i32,
+    pub max: i32,
+    value: &'static AtomicI32,
 }
 
-/// For playing: every parameter is a constant the compiler can fold, and
-/// switches that are off cost nothing.
-#[cfg(feature = "fixed-params")]
-mod kind {
-    pub struct Param(i32);
-
-    impl Param {
-        pub const fn new(value: i32) -> Self {
-            Param(value)
+macro_rules! params {
+    (runtime { $($rname:ident = $rdefault:literal, $rmin:literal, $rmax:literal;)* }
+     search { $($name:ident = $default:literal, $min:literal, $max:literal;)* }) => {
+        mod values {
+            use super::AtomicI32;
+            $(pub static $rname: AtomicI32 = AtomicI32::new($rdefault);)*
+            #[cfg(not(feature = "fixed-params"))]
+            mod search {
+                use super::AtomicI32;
+                $(pub static $name: AtomicI32 = AtomicI32::new($default);)*
+            }
+            #[cfg(not(feature = "fixed-params"))]
+            pub use search::*;
         }
+
+        /// Everything that can be set.
+        pub static ALL: &[Param] = &[
+            $(Param { name: stringify!($rname), default: $rdefault, min: $rmin, max: $rmax, value: &values::$rname },)*
+            $(#[cfg(not(feature = "fixed-params"))]
+            Param { name: stringify!($name), default: $default, min: $min, max: $max, value: &values::$name },)*
+        ];
+
+        $(#[allow(non_snake_case)]
         #[inline(always)]
-        pub const fn get(&self) -> i32 {
-            self.0
-        }
-        pub fn set(&self, _: i32) {}
-    }
+        pub fn $rname() -> i32 {
+            values::$rname.load(Ordering::Relaxed)
+        })*
 
-    macro_rules! params {
-        ($($name:ident = $default:expr, $min:expr, $max:expr;)*) => {
-            $(#[allow(dead_code)] pub const $name: Param = Param::new($default);)*
-
-            pub static ALL: &[(&str, &Param, i32, i32, i32)] = &[];
-        };
-    }
-    pub(super) use params;
+        $(#[allow(non_snake_case)]
+        #[inline(always)]
+        pub fn $name() -> i32 {
+            #[cfg(feature = "fixed-params")]
+            return $default;
+            #[cfg(not(feature = "fixed-params"))]
+            values::$name.load(Ordering::Relaxed)
+        })*
+    };
 }
 
-use kind::params;
-pub use kind::Param;
+/// Sets a parameter by name; false if there is none.
+pub fn set(name: &str, value: i32) -> bool {
+    let param = ALL.iter().find(|p| p.name.eq_ignore_ascii_case(name));
+    if let Some(p) = param {
+        p.value.store(value.clamp(p.min, p.max), Ordering::Relaxed);
+    }
+    param.is_some()
+}
 
 params! {
-    LATERAL = 0, -200, 200;
-    CHAIN = 0, -200, 200;
-    QS_SEE_HIST = 0, 0, 32;
-    ASP_STABLE = 0, 0, 80;
-    EVALDIFF_NEW = 0, 0, 1;
-    CONT_DIM = 0, 0, 2;
-    LMP_HIST = 4000, 0, 20000;
-    SING_PV = 60, 0, 300;
-    CUT_EXT = 0, 0, 1;
-    FIRST_RED = 0, 0, 1200;
-    BONUS_N = 0, 0, 64;
-    MALUS_DECAY = 0, 0, 64;
-    PRIOR_CAPT = 0, 0, 3000;
-    CHECK_CONT = 0, 0, 1;
-    ASP_KEEP = 0, 0, 1;
-    ASP_AVG = 0, 0, 1;
-    TIE = 0, 0, 1;
-    SHUFFLE = 0, 0, 1;
-    QS_SEEALPHA = 0, 0, 1;
-    CAP_LMR = 0, 0, 400;
-    LMR_WINDOW = 0, 0, 600;
-    TTPV_MORE = 0, 0, 600;
-    Q_BONUS_MUL = 0, 0, 1000;
-    Q_BONUS_MAX = 2000, 200, 6000;
-    RATE_MAIN = 16, 2, 80;
-    RATE_C1 = 16, 2, 80;
-    RATE_C2 = 16, 2, 80;
-    RATE_C4 = 16, 2, 80;
-    RATE_C3 = 16, 2, 80;
-    RATE_C6 = 16, 2, 80;
-    RATE_PAWN = 16, 2, 80;
-    PRIOR_MAL = 100, 0, 300;
-    ORD_ESCAPE = 0, 0, 80;
-    ORD_INTO = 0, 0, 80;
-    KILLER_ADD = 9800, 0, 40000;
-    COUNTER_ADD = 9800, 0, 40000;
-    MAIN_W = 16, 0, 64;
-    THEIR_HANG = 80, 0, 300;
-    ORD_SEE = 0, 0, 40000;
-    FUT_FLAT = 1, 0, 1;
-    FUTF_BASE = 130, 0, 300;
-    FUTF_MUL = 12, 0, 80;
-    LMP_EVAL = 0, 0, 400;
-    RFP_FLAT = 0, 0, 1;
-    RFPF_BASE = 60, 0, 200;
-    RFPF_MUL = 12, 0, 60;
-    RFPF_IMPR = 25, 0, 100;
-    RFPF_THREAT = 15, 0, 100;
-    RFPF_ALL = 25, 0, 100;
-    LM = 0, 0, 1;
-    LM_MIX = 256, 0, 256;
-    LM_SLOPE = 150, 0, 500;
-    LM_OFFSET = 0, -400, 600;
-    LM_DEEP = 20, 0, 60;
-    LM_PV = 150, 0, 600;
-    LM_TTPV = 60, 0, 600;
-    LM_CUT = 0, -300, 600;
-    UNC_W = 0, 0, 64;
-    LMR_FEW = 0, 0, 40;
-    THREAT_RFP = 0, 0, 200;
-    THREAT_NMP = 0, 0, 200;
-    SEE_PIN = 0, 0, 1;
-    QS_SEE = 0, 0, 200;
-    HIST_KEEP = 100, 32, 128;
-    LMR_CHECK = 1, 0, 1;
-    LMR_FINE = 1, 0, 1;
-    LMR_FINE_OFF = 0, -256, 256;
-    RE_SKIP = 1, 0, 1;
-    TT_FIRST = 1, 0, 1;
-    QS_CONT = 0, 0, 1;
-    PRIOR_CONT = 0, 0, 32;
-    PRIOR_MALUS = 0, 0, 32;
-    MALUS = 140, 20, 250;
-    MALUS_CAP = 100, 20, 250;
-    CONT3_W = 0, 0, 48;
-    CONT6_W = 0, 0, 48;
-    TT_BLEND = 0, 0, 1;
-    CORR_MINOR_DIV = 0, 0, 96;
-    CORR_CONT4_DIV = 0, 0, 96;
-    BEST_TT = 0, 0, 1000;
-    CUT_FIX = 1, 0, 2;
-    S_IIR = 0, 0, 2;
-    S_CHECK_DEPTH = 0, 0, 20;
-    S_NEG2 = 1, 0, 1;
-    S_STATS = 1, 0, 1;
-    S_PRIOR_ALL = 1, 0, 1;
-    S_LMR = 0, 0, 1;
-    S_CAPSEE = 0, 0, 1;
-    S_PROBCUT_DEPTH = 3, 3, 6;
-    S_EVASIONS = 0, 0, 2;
-    S_QSCHECKS = 0, 0, 1;
-    S_CUT_R = 491, 0, 1024;
-    S_RFP_DEPTH = 13, 4, 20;
-    S_LMR_MIN = 3, 2, 4;
-    S_SAVE_EVAL = 1, 0, 1;
-    S_CYCLE = 0, 0, 1;
-    S19_QSCYCLE = 0, 0, 1;
-    S19_TTVERIFY = 0, 0, 1;
-    S19_TTPEN = 0, 0, 1;
-    S19_TTPRIOR = 0, 0, 4000;
-    S19_CHECKEVAL = 0, 0, 1;
-    HIND_MIN = 1, 1, 4;
-    S19_RAZOR = 0, 0, 1;
-    S19_RFP = 0, 0, 1;
-    S19_NMP = 0, 0, 1;
-    S19_PROBCUT = 0, 0, 1;
-    S19_EVALDIFF = 10, 0, 64;
-    S19_FUT = 0, 0, 1;
-    S19_LMREXT = 0, 0, 2;
-    S19_SINGDEEP = 0, 0, 1;
-    S19_PVTT = 0, 0, 1;
-    CHECK_EXT = 0, 0, 1;
-    FH_BLEND = 0, 0, 1;
-    ALPHA_RED = 1, 0, 3;
-    TM_MOVES = 20, 8, 50;
-    TM_SOFT = 120, 25, 160;
-    TM_HARD = 300, 150, 600;
-    TM_INC = 75, 25, 100;
-    HIST_BONUS_MUL = 157, 60, 400;
-    HIST_BONUS_SUB = 62, 0, 300;
-    HIST_BONUS_MAX = 2021, 600, 3000;
-    RFP_MARGIN = 85, 30, 160;
-    RAZOR_MARGIN = 232, 100, 500;
-    NMP_BASE = 5, 2, 6;
-    NMP_DEPTH_DIV = 3, 2, 5;
-    NMP_EVAL_DIV = 200, 100, 400;
-    NMP_MARGIN_MUL = 25, 5, 40;
-    NMP_MARGIN_BASE = 115, 50, 300;
-    LMP_BASE = 4, 1, 6;
-    FUT_BASE = 123, 40, 250;
-    FUT_MUL = 99, 30, 180;
-    HIST_PRUNE = 4398, 1000, 20000;
-    SEE_QUIET = 26, 10, 80;
-    SEE_CAPTURE = 89, 40, 160;
-    SING_MARGIN = 10, 1, 40;
-    SING_DOUBLE = 18, -60, 80;
-    LMR_BASE = 84, 20, 150;
-    LMR_DIV = 273, 150, 400;
-    LMR_HIST_DIV = 10517, 3000, 40000;
-    ASP_DELTA = 12, 6, 40;
-    QS_FUT = 144, 50, 300;
-    CONT1_W = 18, 0, 48;
-    CONT2_W = 11, 0, 48;
-    CONT4_W = 6, 0, 48;
-    PAWN_HIST_W = 14, 0, 48;
-    TT_CAPTURE_R = 0, 0, 2;
-    EVALHIST_MUL = 8, 0, 30;
-    EVALHIST_MAX = 432, 100, 1500;
-    DEEPER_ON = 1, 0, 1;
-    PROBCUT_ON = 1, 0, 1;
-    PROBCUT_MARGIN = 190, 100, 350;
-    DEEPER_BASE = 38, 10, 120;
-    CORR_PAWN_DIV = 20, 2, 48;
-    CORR_PIECE_DIV = 21, 2, 64;
-    X_LMR = 1, 0, 1;
-    X_HIND = 1, 0, 1;
-    X_SING = 1, 0, 1;
-    X_BNFP = 1, 0, 1;
-    X_NMPV = 1, 0, 1;
-    X_PRIOR = 1, 0, 1;
-    X_LDSE = 1, 0, 1;
-    LMR_TT_LE_ALPHA = 130, 0, 400;
-    LMR_TT_SHALLOW = 41, 0, 300;
-    LMR_CUTOFFS = 350, 0, 600;
-    LMR_IMPR = 104, 0, 300;
-    LMR_CORR = 6, 0, 12;
-    LMR_PARENT = 86, 0, 200;
-    HIND_UP = 1, 1, 4;
-    HIND_DOWN = 16, 0, 200;
-    SING_TRIPLE = 90, -60, 200;
-    SING_NEG_TT = 3, 0, 3;
-    SING_NEG_CUT = 3, 0, 3;
-    SING_MC_W = 8, 5, 10;
-    SING_MIN_DEPTH = 6, 4, 9;
-    LDSE_DEPTH = 8, 3, 9;
-    LDSE_MARGIN = 28, 0, 100;
-    BNFP_BASE = 21, 0, 150;
-    BNFP_MUL = 91, 30, 200;
-    NMPV_DEPTH = 13, 8, 24;
-    PRIOR_W = 35, 0, 200;
-    PRIOR_DELTA = 60, 0, 200;
-    ORD_THREAT = 13, 0, 48;
-    ORD_CHECK = 11412, 0, 24000;
-    CAP_ORD_W = 10, 0, 64;
-    TTPV_LMR = 175, 0, 768;
-    TTPV_RFP = 1, 0, 1;
-    QS_LMP = 2, 0, 8;
-    QS_CAPFUT = 1, 0, 1;
-    CORR_CONT_DIV = 27, 0, 96;
-    NMP_CUT = 0, 0, 1;
-    ASP_FH_RED = 0, 0, 4;
-    PROBCUT_SORT = 0, 0, 1;
-    PV_HIST = 13, 0, 32;
-    TT_HIST = 4, 0, 32;
-    EVAL_MAT = 19, 0, 40;
-    OPTIMISM = 17, 0, 200;
-    THREAT_HIST = 1, 0, 1;
-    QS_BLEND = 0, 0, 16;
-    DRAW_JITTER = 1, 0, 1;
-    CORR_PRUNE = 23, 0, 64;
-    IMPR_PLY4 = 0, 0, 1;
-    TM_RAMP = 50, 0, 90;
-    TM_MOVES0 = 32, 10, 60;
-    TM_LAT = 150, 0, 500;
-    TM_OPP = 40, 0, 100;
-    TM_EVEN = 40, 0, 100;
-    TM_TREND = 20, 0, 60;
-    TM_NODE_BASE = 150, 100, 400;
-    TM_NODE_MUL = 100, 50, 300;
-    TM_NODE_MIN = 60, 30, 100;
-    TM_NODE_MAX = 140, 100, 300;
-    TT_CUT_DEPTH = 1, 0, 1;
-    TT_CUT_NODE = 1, 0, 10;
-    RFP_WORSEN = 4, 0, 80;
-    IMPR_BETA = 1, 0, 1;
-    NMP_FAIL_RED = 0, 0, 150;
-    NMP_TT_CAP = 0, 0, 1;
-    PROBCUT_IMPR = 13, 0, 150;
-    SMALL_PROBCUT = 72, 0, 800;
-    FUT_HIST = 0, 0, 128;
-    FUT_BEST = 0, 0, 1;
-    CAP_FUT = 33, 0, 400;
-    CAP_FUT_MUL = 172, 50, 300;
-    SEE_CAP_HIST = 25, 0, 128;
-    SING_TTPV = 0, 0, 20;
-    LMR_CUT_NOTT = 13, 0, 768;
-    LMR_ALPHA_EVAL = 2, 0, 32;
-    LMR_ALL = 74, 0, 512;
-    POST_LMR_HIST = 369, 0, 2000;
-    QS_HIST = 24, 0, 400;
-    LOW_PLY_W = 10, 0, 48;
-    TM_BMC = 0, 0, 150;
-    TM_EFFORT = 0, 0, 1;
-    TM_FIT = 0, 0, 1;
-}
+    runtime {
+        // moves the remaining time should last for, at the start and in the end
+        TM_MOVES = 46, 15, 100;
+        TM_MOVES_END = 24, 8, 60;
+        // percent more time for each step of doubt about the position
+        TM_DOUBT = 0, 0, 30;
+        // percent of the increment to spend
+        TM_INC = 80, 0, 100;
+        // most a move may take: percent of the normal time and of the clock
+        TM_MAX = 500, 100, 1500;
+        TM_MAX_CLOCK = 40, 5, 80;
+        // how much the normal time stretches, in percent
+        TM_EFFORT = 210, 100, 300;
+        TM_CHANGES = 40, 0, 200;
+        TM_DROP = 25, 0, 200;
+        // percent more when the opponent's time is ours too
+        TM_PONDER = 25, 0, 100;
+    }
+    search {
+        // aspiration window
+        ASP_BASE = 20, 4, 100;
+        ASP_GROW = 68, 10, 200;
 
-/// Sets the parameter called `name` (any letter case); false if there is none.
-pub fn set(name: &str, value: i32) -> bool {
-    match ALL.iter().find(|p| p.0.eq_ignore_ascii_case(name)) {
-        Some(&(_, param, _, min, max)) => {
-            param.set(value.clamp(min, max));
-            true
-        }
-        None => false,
+        // a static evaluation this far beyond the window settles a shallow node
+        STAND_DEPTH = 5, 0, 20;
+        STAND_BASE = 68, -100, 500;
+        STAND_SLOPE = 52, 0, 300;
+        // for the square of the depth, in tenths
+        STAND_CURVE = 5, -50, 200;
+        STAND_CUT = 102, 0, 400;
+        STAND_TREND = 43, 0, 200;
+        // for 100 units of correction
+        STAND_DOUBT = 11, 0, 200;
+        // with a quiet move in the table, and close to the expected line
+        STAND_QUIET = 13, -200, 600;
+        STAND_LINE = 8, -200, 600;
+        STAND_ATTACKED = 0, 0, 300;
+        LINE_STAYS = 0, 0, 1;
+        // how far the doubt of our own network counts, in percent, and what it
+        // adds for null moves and takes from the reduction for each step
+        DOUBT_STAND = 70, -200, 200;
+        DOUBT_FUT = 0, -200, 200;
+        DOUBT_CORR = 0, -200, 200;
+        DOUBT_QS = 0, -200, 200;
+        DOUBT_NULL = 0, -400, 400;
+        DOUBT_PROBE = 0, -200, 200;
+        DOUBT_RAZOR = 0, -200, 200;
+        DOUBT_RED = 0, -200, 600;
+        // from this doubt on, and this near to beta, the end of a line gets one
+        // more ply
+        DOUBT_LEAF = 8, 4, 8;
+        DOUBT_NEAR = 100, 0, 1000;
+        // worth of each step of doubt for the side we play
+        DOUBT_LIKE = 0, -60, 60;
+        // how much of the part above beta is kept, in percent
+        BLEND = 35, 0, 100;
+        // the same for searched nodes: beta counts as much as so many tenths of
+        // a ply
+        SOFTEN = 10, 0, 60;
+        RAZOR_DEPTH = 3, 0, 12;
+        RAZOR_BASE = 480, 0, 1200;
+        RAZOR_SLOPE = 156, 0, 800;
+        RAZOR_CUT = 109, -500, 1000;
+
+        // How deep a table entry has to be to settle a node: plies more for
+        // scores above beta, less for those below. Up to the depth HASH_GUARD
+        // only scores on the expected side count.
+        HASH_HIGH = 0, -1, 2;
+        HASH_LOW = 0, -2, 2;
+        HASH_GUARD = 1, 0, 20;
+        // off at the maximum
+        HASH_FAR = 870, 50, 3000;
+
+        NULL_DEPTH = 1, 1, 8;
+        NULL_BASE = 407, 100, 800;
+        NULL_SLOPE = 38, 0, 80;
+        NULL_EVAL = 175, 50, 1000;
+        NULL_MARGIN = 57, -200, 300;
+        NULL_VERIFY = 14, 6, 40;
+        // also where no move is expected to reach beta
+        NULL_ALWAYS = 0, 0, 1;
+        // evaluation it takes more there, and less per 100 units of trend
+        NULL_ALL = -6, -300, 600;
+        NULL_ATTACKED = 0, -100, 400;
+        NULL_TREND = -3, -100, 200;
+        // a ply less after a null move that failed by no more than this
+        NULL_NEAR = 16, 0, 300;
+
+        PROBE_DEPTH = 5, 3, 20;
+        PROBE_MARGIN = 283, 50, 800;
+        PROBE_REDUCTION = 2, 2, 8;
+        // lower when things get better, higher where no cut is expected, and
+        // plies less for a pile of 1000 units above it
+        PROBE_TREND = 5, -100, 300;
+        PROBE_ALL = -7, -200, 800;
+        PROBE_MORE = 0, 0, 6;
+
+        IIR_DEPTH = 3, 1, 20;
+        // also with a move from a search so many plies shallower
+        IIR_OLD = 7, 1, 20;
+        IIR_TWICE = 30, 2, 30;
+
+        // singular moves
+        SING_DEPTH = 5, 4, 20;
+        SING_TT = 4, 0, 8;
+        SING_MARGIN = 23, 2, 100;
+        SING_DOUBLE = 23, 0, 300;
+        SING_TRIPLE = 481, 0, 1500;
+        SING_LINE = 0, -20, 60;
+        // plies less where the table move isn't the only good one
+        SING_LESS = 1, 0, 4;
+        SING_CUT = 1, 0, 4;
+        SING_TRUST = 7, -200, 200;
+        // In shallow nodes a ply more for the table move without a test, if the
+        // evaluation is this far below alpha. Off at the maximum.
+        SING_SHALLOW = 1034, 0, 2000;
+        SING_WIDER = 0, 0, 1;
+        // how much of the score above beta is kept when several moves are good
+        MULTI_BLEND = 85, 0, 150;
+
+        // Late moves are reduced by how unlikely it is that they turn out best.
+        // The parts of the log-odds come from full searches of sampled moves;
+        // everything is in 1/1024 plies, for a move number or depth e times as
+        // high, a pawn more between evaluation and alpha and so on.
+        RED_BASE = 589, -4000, 6000;
+        RED_MOVES = 841, 0, 3000;
+        RED_DEPTH = 552, 0, 3000;
+        RED_BOTH = -60, -1000, 1000;
+        RED_HISTORY = 445, 0, 3000;
+        RED_GAP = 1357, 0, 4000;
+        RED_GAP_MAX = 218, 0, 1500;
+        RED_CUT = 61, -4000, 4000;
+        RED_PV = 1340, -1000, 4000;
+        RED_TREND = 579, -1000, 3000;
+        RED_CHECK = 942, -1000, 4000;
+        RED_CAPTURE = 1926, -4000, 4000;
+        // for every move that raised alpha before
+        RED_RAISED = 469, -1000, 4000;
+        // the table move is a capture
+        RED_TABLE_NOISY = 16, -1000, 4000;
+        // for 100 units of correction
+        RED_DOUBT = 169, -1000, 4000;
+        // several children failed high already
+        RED_CUTOFFS = 90, -1000, 4000;
+        // the table knows the node from a search at least as deep
+        RED_KNOWN = 11, -2000, 2000;
+        // no move is expected to reach beta
+        RED_ALL = 100, -2000, 4000;
+        // a move is expected to reach beta, but the table knows none
+        RED_BLIND = -68, -2000, 5000;
+        // for 100 units between the table move and all others
+        RED_SINGULAR = 37, -500, 2000;
+        // for every ply the move before was reduced
+        RED_PARENT = 59, -500, 1000;
+        // the table move usually is the best one
+        RED_TRUST = -44, -2000, 2000;
+        // less with a wide window
+        RED_WINDOW = 114, -1000, 4000;
+        // the first move is reduced, too, if there is more than this against it;
+        // off at the maximum
+        RED_FIRST = 5504, 0, 8000;
+        // once expected to matter, but the table says no move is good enough
+        RED_LINE_LOW = -159, -1000, 4000;
+        // how much of what rounding took off is made up for in the next node
+        RED_CARRY = 526, 0, 1024;
+        // by how late the moves on the way here came
+        RED_LATE = 0, -200, 400;
+        RED_SCALE = 87, 0, 600;
+        // One move was expected to reach beta. After the first one didn't, a
+        // short look at the others has to do; more so if the table knew none.
+        RED_HURRY = 272, -2000, 8000;
+        RED_HURRY_BLIND = 47, -2000, 5000;
+        // plies that a promising late move may go beyond the full depth
+        RED_LONGER = 0, 0, 2;
+        // a reduced search that beats the best score by more is repeated a ply
+        // deeper, by less a ply shallower
+        AGAIN_DEEPER = 92, 0, 2000;
+        AGAIN_SHALLOWER = 14, 0, 200;
+        // after a reduction of so many plies a node is searched deeper if the
+        // evaluation gained this much for the opponent, shallower if it lost
+        HIND_PLIES = 3, 1, 8;
+        HIND_DEEPER = 880, 0, 2000;
+        HIND_SHALLOWER = 794, 0, 2000;
+
+        // pruning of single moves by the depth left after the reduction
+        SKIP_BASE = 4, 0, 30;
+        SKIP_SLOPE = 101, 10, 500;
+        // percent fewer moves for a side that isn't getting better
+        SKIP_TREND = 3, 0, 90;
+        // nothing is pruned in check
+        EVADE_ALL = 1, 0, 1;
+        FUT_DEPTH = 9, 0, 20;
+        FUT_BASE = 3, 0, 1000;
+        FUT_SLOPE = 80, 10, 600;
+        FUT_DOUBT = 0, -200, 300;
+        // for odds e times as high
+        FUT_ODDS = 15, -100, 800;
+        HIST_DEPTH = 4, 0, 12;
+        HIST_BASE = 2858, -4000, 10000;
+        HIST_PRUNE = 3162, 0, 10000;
+        SEE_QUIET = 47, 0, 200;
+        SEE_NOISY = 109, 0, 400;
+        SEE_ODDS = 16, -100, 200;
+        FUTC_BASE = 393, 0, 1500;
+        FUTC_SLOPE = 215, 0, 800;
+
+        QS_MARGIN = 261, 0, 1000;
+        QS_SEE = -48, -300, 300;
+        // quiet checks at the first ply of the quiescence search
+        QS_CHECKS = 0, 0, 1;
+        // captures tried before only those of the piece that just moved are left;
+        // off at the maximum
+        QS_MANY = 5, 1, 100;
+        // share of what is missing to alpha that a capture has to win, in percent
+        QS_NEED = 22, 0, 150;
+        // how much of the part above beta is kept, in percent
+        QS_BLEND = 100, 0, 100;
+
+        // what is known about quiet moves before anything is learned: odds
+        // against a move, less if a cheaper piece attacks the piece, more if it
+        // goes where one attacks, less if it gives check
+        ODDS_AGAINST = 2745, 0, 10000;
+        ODDS_ESCAPE = 1269, 0, 8000;
+        ODDS_HANGING = 7254, 0, 16000;
+        ODDS_CHECK = 1466, 0, 8000;
+        // for a pawn that the move wins in the evaluation on average, after it
+        // got the tempo back
+        ODDS_GAIN = 1438, -2000, 12000;
+        ODDS_TEMPO = 25, -100, 200;
+        // log-odds from which on a capture comes before all quiet moves, and
+        // what winning material adds to them
+        CAPTURE_FIRST = -16000, -16000, 4000;
+        CAPTURE_WINS = 1000, 0, 8000;
+        // how much a capture may lose and still come early: percent of the
+        // victim, and hundredths of a pawn by its odds
+        FIRST_LOSS = 0, 0, 100;
+        FIRST_ODDS = 0, 0, 200;
+        // learning rates of the move statistics
+        LEARN_BASE = 224, 0, 1000;
+        LEARN_DEPTH = 160, 0, 500;
+        LEARN_MAX = 1101, 10, 4000;
+        // also from quiet moves that failed before a capture was best, and from
+        // moves that no reply was good enough against
+        LEARN_ALL = 1, 0, 1;
+        // how far every table learns for itself, and how steep it takes itself
+        LEARN_ALONE = 0, 0, 1024;
+        LEARN_SPREAD = 1024, 100, 8000;
+        LEARN_REPLY = 1, 0, 1;
+        LEARN_REFUTED = 0, 0, 2048;
+        // a ply more weight for results this far above beta
+        LEARN_CLEAR = 785, 0, 2000;
+        // percent less for every move tried before
+        LEARN_DECAY = 0, 0, 60;
+        // plies more weight if the evaluation didn't see the good move coming
+        LEARN_SURPRISE = 2, 0, 2;
+        // weight of what the repeated search of a reduced move shows, in 1/1024
+        LEARN_NOW = 33, 0, 2048;
+
+        // How fast statistics settle: a step after n cases is divided by
+        // 1 + n * LEARN_SETTLE / 1024, counting LEARN_SEEN cases at most.
+        LEARN_SETTLE = 24, 0, 2048;
+        LEARN_SEEN = 40, 1, 255;
+        // Share of the usual step for statistics about both squares together with
+        // the moves 4 and 6 plies back, the pawn structure, and the first plies
+        // of this search, in 1/1024. Without it they are left out.
+        LEARN_FAR = 157, 0, 2048;
+        LEARN_STRUCTURE = 229, 0, 2048;
+        LEARN_NEAR = 152, 0, 4096;
+
+        // The evaluation counts less where the halves of the network disagree,
+        // more with many pieces left, and the side that did well before gets a
+        EVAL_MASS = 41, -300, 600;
+        MOOD = 3, 0, 300;
+
+        // corrections of the static evaluation
+        CORR_RATE = 7, 0, 128;
+        CORR_MAX = 145, 0, 512;
+        CORR_CLIP = 350, 20, 1000;
+        CORR_WEIGHT = 51, 0, 100;
+        // also by the last two moves (1), the last and the one four plies ago
+        // (2), the minor pieces (4)
+        CORR_MORE = 0, 0, 7;
+        FIFTY = 347, 110, 2000;
+
+        // whether threads learn together
+        SHARE_MOVES = 0, 0, 1;
+        SHARE_CORR = 1, 0, 1;
+        // whether helpers leave out depths that half of the threads have begun
+        SPREAD = 1, 0, 1;
+
+        S_CYCLE = 1, 0, 1;
     }
 }

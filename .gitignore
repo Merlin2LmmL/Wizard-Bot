@@ -4,7 +4,7 @@
 /Stockfish/
 /temp_deleted/
 *.zip
-!/nn-5af11540bbfe.nnue
+!/wizard-11.wiz
 *.wasm
 *.rmeta
 *.rlib

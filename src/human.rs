@@ -3,23 +3,21 @@
 //! reasonable moves the way a person tends to, sometimes overlooks the reply,
 //! and spends its clock unevenly.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::book;
+use crate::eval::MATE_SCORE;
 use crate::movegen::{attackers_of, generate_legal_moves, is_in_check, see};
 use crate::position::{Color, Move, MoveFlag, MoveList, PieceType, Position};
-use crate::search::{
-    iterative_deepening, SearchLimits, SearchState, CLOCK_START_BITS, GO_TOKEN, HARD_DEADLINE_BITS,
-    HASH_MB, NODE_LIMIT, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS,
-};
+use crate::search::{Limits, Search, Signals, MAX_PLY, PAWN};
 
 pub const MIN_ELO: i32 = 600;
 pub const MAX_ELO: i32 = 2500;
 const MATE: i32 = 30000;
 
 /// (requested rating, rating the traits are tuned for), measured in games
-/// against Stockfish's limited strength. Below 1500 is not measured.
+/// in matches against engines of known strength. Below 1500 is not measured.
 const CALIBRATION: [(f64, f64); 5] =
     [(600.0, 600.0), (1500.0, 1310.0), (1850.0, 1800.0), (2245.0, 2100.0), (2500.0, 2320.0)];
 
@@ -101,7 +99,7 @@ pub struct Human {
     pub timing: bool,
     style: Style,
     rng: Rng,
-    search: Option<SearchState>,
+    search: Option<Search>,
     /// Square the opponent just captured on, if the last move was a capture.
     recapture: Option<u8>,
 }
@@ -145,31 +143,14 @@ impl Human {
         if pos.halfmove_clock >= 100 {
             return 0;
         }
-        let limits = SearchLimits { max_depth: depth, deadline_ms: f64::MAX };
-        let mut score = 0;
-        let token = GO_TOKEN.load(Ordering::SeqCst);
-        let search = self.search.get_or_insert_with(|| {
-            // shallow searches get by with a small table
-            let hash = HASH_MB.swap(16, Ordering::SeqCst);
-            let search = SearchState::new();
-            HASH_MB.store(hash, Ordering::SeqCst);
-            search
-        });
-        iterative_deepening(&mut pos.clone(), search, limits, token, |line: &str| {
-            let mut words = line.split_whitespace();
-            while let Some(word) = words.next() {
-                if word == "score" {
-                    let kind = words.next();
-                    let value: i32 = words.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    score = match kind {
-                        Some("mate") if value > 0 => MATE - value,
-                        Some("mate") => -MATE - value,
-                        _ => value,
-                    };
-                }
-            }
-        });
-        score
+        // shallow searches get by with a small table
+        let search = self.search.get_or_insert_with(|| Search::new(16, 1));
+        let score = search.run(pos, &Limits::depth(depth), &Signals::default(), |_| {}).score;
+        // mates in moves, everything else in centipawns
+        match MATE_SCORE - score.abs() {
+            plies if plies < MAX_PLY as i32 => score.signum() * (MATE - (plies + 1) / 2),
+            _ => score * 100 / PAWN,
+        }
     }
 
     /// What the move does for someone going by general principles, in
@@ -362,20 +343,15 @@ impl Human {
     }
 
     /// Picks a move, takes its time over it and reports it.
-    pub fn go<F: FnMut(&str)>(&mut self, pos: &Position, recapture: Option<u8>, clock: &Clock, ponder: bool, send: &mut F) {
+    pub fn go<F: FnMut(&str)>(&mut self, pos: &Position, recapture: Option<u8>, clock: &Clock, ponder: bool, signals: &Signals, number: u64, send: &mut F) {
+        let stopped = || signals.stop.load(Relaxed) >= number || signals.quit.load(Relaxed);
         if ponder {
             // no pondering: wait for the opponent to actually move
-            while CLOCK_START_BITS.load(Ordering::SeqCst) == 0 && !STOP_FLAG.load(Ordering::SeqCst) {
+            while signals.ponderhit.load(Relaxed) < number && !stopped() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
         self.recapture = recapture;
-
-        // these searches are bounded by depth alone, on one thread
-        HARD_DEADLINE_BITS.store(f64::MAX.to_bits(), Ordering::SeqCst);
-        SOFT_DEADLINE_BITS.store(0, Ordering::SeqCst);
-        NODE_LIMIT.store(0, Ordering::SeqCst);
-        let threads = THREADS.swap(1, Ordering::SeqCst);
 
         let started = Instant::now();
         let pressure = match clock.time_left {
@@ -383,15 +359,13 @@ impl Human {
             Some(left) if left < 30_000.0 => 1.3,
             _ => 1.0,
         };
-        let choice = self.choose(pos, pressure);
-        THREADS.store(threads, Ordering::SeqCst);
-        let Some(choice) = choice else {
+        let Some(choice) = self.choose(pos, pressure) else {
             send("bestmove 0000");
             return;
         };
         if self.timing {
             let wait = Duration::from_millis(self.think_time(pos, clock, choice.effort) as u64);
-            while started.elapsed() < wait && !STOP_FLAG.load(Ordering::SeqCst) {
+            while started.elapsed() < wait && !stopped() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

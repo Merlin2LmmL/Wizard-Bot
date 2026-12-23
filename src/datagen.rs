@@ -1,36 +1,35 @@
-//! Training data: self-play games written as fixed-size records of the
-//! active NNUE features, so the trainer never has to know the board.
+//! Training data from games the engine plays against itself, as the plain
+//! positions, so any kind of network can be trained on them.
 //!
-//! Record (136 bytes): 32 u16 feature indices for white's view, 32 for
-//! black's (unused slots 0xFFFF), side to move (0 white), layer-stack
-//! bucket, i16 score (side to move, cp), i8 result (side to move: -1/0/1).
+//! Record (32 bytes): u64 occupied squares, 32 half bytes with the pieces on
+//! them in that order (piece type 0..=5, plus 8 for black; low half first),
+//! i16 score of the search and i16 bare eval (both for the side to move, in
+//! the network's units), i8 result for the side to move (-1/0/1), u8 side to
+//! move (0 white), u16 half moves played.
 
-use crate::eval::to_nnue;
 use crate::movegen::{generate_legal_moves, is_in_check};
-use crate::nnue::features::{append_active_indices, ActiveIndices};
-use crate::nnue::position::{BLACK, WHITE};
 use crate::position::*;
-use crate::search::{iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HARD_DEADLINE_BITS, MAX_DEPTH, NODE_LIMIT};
+use crate::search::{is_insufficient_material, Limits, Search, Signals};
 use std::io::Write;
-use std::sync::atomic::Ordering;
 
-pub const RECORD_BYTES: usize = 136;
+pub const RECORD_BYTES: usize = 32;
 
-pub fn record(pos: &Position, score: i32, result: i8) -> [u8; RECORD_BYTES] {
-    let nnue_pos = to_nnue(pos);
-    let mut out = [0xFFu8; RECORD_BYTES];
-    for (side, perspective) in [WHITE, BLACK].into_iter().enumerate() {
-        let mut active = ActiveIndices::new();
-        append_active_indices(&nnue_pos, perspective, &mut active);
-        for (i, &index) in active.as_slice().iter().enumerate() {
-            out[(side * 32 + i) * 2..(side * 32 + i) * 2 + 2].copy_from_slice(&(index as u16).to_le_bytes());
+pub fn record(pos: &Position, score: i32, eval: i32, result: i8) -> [u8; RECORD_BYTES] {
+    let mut out = [0; RECORD_BYTES];
+    out[..8].copy_from_slice(&pos.occ_all.to_le_bytes());
+    let mut n = 0;
+    for square in 0..64 {
+        if let Some((color, piece)) = pos.piece_at(square) {
+            out[8 + n / 2] |= (piece as u8 | (color.idx() as u8) << 3) << (n % 2 * 4);
+            n += 1;
         }
     }
-    out[128] = pos.side_to_move.idx() as u8;
-    out[129] = ((pos.occ_all.count_ones() as i32 - 1) / 4) as u8;
-    out[130..132].copy_from_slice(&(score.clamp(-32000, 32000) as i16).to_le_bytes());
-    out[132] = result as u8;
-    out[133..].fill(0);
+    let short = |v: i32| (v.clamp(-32000, 32000) as i16).to_le_bytes();
+    out[24..26].copy_from_slice(&short(score));
+    out[26..28].copy_from_slice(&short(eval));
+    out[28] = result as u8;
+    out[29] = pos.side_to_move.idx() as u8;
+    out[30..].copy_from_slice(&(pos.ply() as u16).to_le_bytes());
     out
 }
 
@@ -45,8 +44,34 @@ impl Rng {
     }
 }
 
-fn insufficient_material(pos: &Position) -> bool {
-    crate::search::is_insufficient_material(pos)
+/// The position of a record as a FEN, without what the record doesn't say.
+pub fn board_of(record: &[u8]) -> String {
+    let occupied = u64::from_le_bytes(record[..8].try_into().unwrap());
+    let mut board = [None; 64];
+    let squares = (0..64).filter(|s| occupied >> s & 1 != 0);
+    for (n, square) in squares.enumerate() {
+        let piece = record[8 + n / 2] >> (n % 2 * 4) & 15;
+        let letter = b"pnbrqk"[(piece & 7) as usize] as char;
+        board[square] = Some(if piece < 8 { letter.to_ascii_uppercase() } else { letter });
+    }
+    let rank = |r: usize| {
+        let (mut text, mut empty) = (String::new(), 0);
+        for square in board[r * 8..r * 8 + 8].iter().chain([&Some('/')]) {
+            match square {
+                None => empty += 1,
+                Some(letter) => {
+                    if empty > 0 {
+                        text += &empty.to_string();
+                        empty = 0;
+                    }
+                    text.push(*letter);
+                }
+            }
+        }
+        text
+    };
+    let ranks: String = (0..8).rev().map(rank).collect();
+    format!("{} {} - - 0 1", ranks.trim_end_matches('/'), if record[29] == 0 { "w" } else { "b" })
 }
 
 /// Plays `games` games at a fixed depth (from 1000 up: that many nodes per
@@ -54,16 +79,9 @@ fn insufficient_material(pos: &Position) -> bool {
 /// Returns the number of positions written.
 pub fn generate<W: Write>(games: usize, depth: i32, seed: u64, out: &mut W) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    // no clock: the default deadline of 0 would end every search at once
-    HARD_DEADLINE_BITS.store(f64::MAX.to_bits(), Ordering::SeqCst);
-    let depth = if depth >= 1000 {
-        NODE_LIMIT.store(depth as u64, Ordering::SeqCst);
-        MAX_DEPTH
-    } else {
-        depth
-    };
+    let limits = if depth >= 1000 { Limits::nodes(depth as u64) } else { Limits::depth(depth) };
     let mut written = 0;
-    let mut state = SearchState::new();
+    let mut search = Search::new(32, 1);
     for _ in 0..games {
         let mut pos = Position::startpos();
         // random opening so the games differ
@@ -83,10 +101,11 @@ pub fn generate<W: Write>(games: usize, depth: i32, seed: u64, out: &mut W) -> u
             continue;
         }
 
-        let mut kept: Vec<(Position, i32)> = Vec::new();
+        let mut kept: Vec<([u8; RECORD_BYTES], Color)> = Vec::new();
         let mut result_white: i8 = 0;
         let mut winning_streak = 0;
-        let mut last_sign = 0;
+        let mut last_leader = 0;
+        let mut first = true;
         for _ply in 0..400 {
             let mut list = MoveList::new();
             generate_legal_moves(&pos, &mut list);
@@ -98,33 +117,34 @@ pub fn generate<W: Write>(games: usize, depth: i32, seed: u64, out: &mut W) -> u
                 break;
             }
             let repeats = pos.undo_stack.iter().filter(|u| u.prev_zobrist == pos.zobrist_key).count();
-            if pos.halfmove_clock >= 100 || insufficient_material(&pos) || repeats >= 2 {
+            if pos.halfmove_clock >= 100 || is_insufficient_material(&pos) || repeats >= 2 {
                 break;
             }
-            state.local.stopped = false;
-            let limits = SearchLimits { max_depth: depth, deadline_ms: f64::MAX };
-            let best = iterative_deepening(&mut pos, &mut state, limits, GO_TOKEN.load(Ordering::SeqCst), |_| {});
-            let score = state.local.root_score;
-            if best.is_null() {
+            let outcome = search.run(&pos, &limits, &Signals::default(), |_| {});
+            let (best, score) = (outcome.best, outcome.score);
+            // random moves often lose at once; such games teach little
+            if first && score.abs() > 700 {
                 break;
             }
+            first = false;
             // adjudicate clearly decided games
-            let sign = if score.abs() >= 1200 { score.signum() } else { 0 };
-            winning_streak = if sign != 0 && sign == last_sign { winning_streak + 1 } else if sign != 0 { 1 } else { 0 };
-            last_sign = sign;
-            if winning_streak >= 4 {
-                let stm_wins = score > 0;
-                result_white = if (pos.side_to_move == Color::White) == stm_wins { 1 } else { -1 };
+            let for_white = if pos.side_to_move == Color::White { score } else { -score };
+            let leader = if for_white.abs() >= 2500 { for_white.signum() } else { 0 };
+            winning_streak = if leader == last_leader { winning_streak + 1 } else { 1 };
+            last_leader = leader;
+            if leader != 0 && winning_streak >= 5 {
+                result_white = leader as i8;
                 break;
             }
-            if !in_check && !best.flag().is_capture() && !best.flag().is_promotion() && score.abs() < 2000 {
-                kept.push((pos.clone(), score));
+            if !in_check && !best.flag().is_capture() && !best.flag().is_promotion() && score.abs() < 6500 {
+                let eval = crate::eval::evaluate_raw(&mut pos);
+                kept.push((record(&pos, score, eval, 0), pos.side_to_move));
             }
             pos.make_move(best);
         }
-        for (p, score) in &kept {
-            let result = if p.side_to_move == Color::White { result_white } else { -result_white };
-            out.write_all(&record(p, *score, result)).unwrap();
+        for (record, side) in &mut kept {
+            record[28] = if *side == Color::White { result_white } else { -result_white } as u8;
+            out.write_all(record).unwrap();
             written += 1;
         }
     }

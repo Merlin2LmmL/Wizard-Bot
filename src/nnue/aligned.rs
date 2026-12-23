@@ -21,7 +21,7 @@ impl Int for i32 {}
 impl<T: Int> Aligned<T> {
     pub fn zeroed(len: usize) -> Self {
         let bytes = len * std::mem::size_of::<T>();
-        Aligned { lines: vec![Line([0; 64]); (bytes + 63) / 64], len, kind: std::marker::PhantomData }
+        Aligned { lines: crate::memory::big_table((bytes + 63) / 64, || Line([0; 64])), len, kind: std::marker::PhantomData }
     }
 }
 

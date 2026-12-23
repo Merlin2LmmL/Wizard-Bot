@@ -57,7 +57,7 @@ for i in range(len(rows), len(X)):
         sides.append(['option.' + o for n, s in zip(names, X[i]) if s == sign for o in cfg['factors'][n].split()])
     log = os.path.join(here, 'factor.log')
     cmd = [fc, '-engine', 'name=a', 'cmd=' + cfg['bin'], *sides[0], '-engine', 'name=b', 'cmd=' + cfg['bin'], *sides[1],
-           '-each', 'proto=uci', 'tc=' + cfg['tc'], 'option.Hash=16', 'option.Threads=1', *['option.' + o for o in cfg.get('common', '').split()],
+           '-each', 'proto=uci', *(['tc=inf', 'nodes=%d' % cfg['nodes']] if 'nodes' in cfg else ['tc=' + cfg['tc']]), 'option.Hash=16', 'option.Threads=1', *['option.' + o for o in cfg.get('common', '').split()],
            '-rounds', str(cfg['pairs']), '-games', '2', '-repeat', '-concurrency', str(cfg.get('conc', 22)), '-recover',
            '-resign', 'movecount=3', 'score=500', 'twosided=true', '-draw', 'movenumber=30', 'movecount=6', 'score=8',
            '-openings', 'file=' + cfg['book'], 'format=epd', 'order=random', '-srand', str(1000 + i)]

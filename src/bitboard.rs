@@ -286,64 +286,98 @@ fn nearest_blocker(_square: u8, dir: usize, blockers: Bitboard) -> u8 {
 // startup. Searching for them by brute force is the expensive part (was
 // ~300-400ms of blocking, synchronous rejection-sampling — a real problem
 // given this engine runs in WASM and that cost would land on the first
-// move of every session). Baking them in leaves only the *cheap* half of
-// the old startup work: for each square, walk its ~2^bits occupancy
-// subsets once (Carry-Rippler) and drop each precomputed attack set
-// straight into its table slot. No candidates are rejected, nothing is
-// searched — this is a single deterministic pass per square, on the
-// order of low single-digit milliseconds total.
+// move of every session). With them baked in the compiler fills the tables.
 //
 // If the ray tables ever change (they shouldn't — they're a fixed
 // geometric fact about an 8x8 board), the constants can be regenerated
 // with the `regen_magic_numbers` test below.
 // ---------------------------------------------------------------------
 
-struct MagicEntry {
+struct Magic {
     mask: Bitboard,
     magic: u64,
     shift: u32,
-    attacks: Vec<Bitboard>,
+    /// Where the square's part of `attacks` begins.
+    start: u32,
 }
 
-struct MagicTables {
-    rook: Vec<MagicEntry>,
-    bishop: Vec<MagicEntry>,
+struct Sliders {
+    rook: [Magic; 64],
+    bishop: [Magic; 64],
+    attacks: [Bitboard; ROOK_SETS + BISHOP_SETS],
 }
 
-static MAGIC_TABLES: std::sync::OnceLock<MagicTables> = std::sync::OnceLock::new();
+const ROOK_SETS: usize = 102400;
+const BISHOP_SETS: usize = 5248;
 
-#[inline]
-fn magic_tables() -> &'static MagicTables {
-    MAGIC_TABLES.get_or_init(build_magic_tables)
-}
+// worked out by the compiler, so that a lookup needn't check for it
+#[allow(long_running_const_eval)]
+static SLIDERS: Sliders = build_sliders();
 
-/// The relevant-occupancy mask for a slider on `square` moving along
-/// `dirs`: every square a blocker could occupy that actually changes the
-/// attack set. The outermost square in each direction is excluded, since
-/// whether it's occupied or not never changes the resulting attack
-/// bitboard (the ray already terminates there either way).
-fn relevant_mask(square: u8, dirs: &[usize; 4]) -> Bitboard {
-    let mut mask: Bitboard = 0;
-    let r0 = rank_of(square) as i32;
-    let f0 = file_of(square) as i32;
-    for &dir in dirs.iter() {
-        let (dr, df) = dir_delta(dir);
-        let mut r = r0 + dr;
-        let mut f = f0 + df;
-        let mut squares: Vec<u8> = Vec::new();
-        while (0..8).contains(&r) && (0..8).contains(&f) {
-            squares.push(sq(r as u8, f as u8));
+/// Squares a slider reaches from `square`, up to and including the first
+/// piece in each direction. Without `edges` the last square of each line is
+/// left out: whether something stands there makes no difference to the attacks.
+const fn walk(square: u8, occ: Bitboard, dirs: &[usize; 4], edges: bool) -> Bitboard {
+    let mut reached = 0;
+    let mut i = 0;
+    while i < dirs.len() {
+        let (dr, df) = dir_delta(dirs[i]);
+        let (mut r, mut f) = ((square / 8) as i32 + dr, (square % 8) as i32 + df);
+        while r >= 0 && r < 8 && f >= 0 && f < 8 {
+            let inside = r + dr >= 0 && r + dr < 8 && f + df >= 0 && f + df < 8;
+            let here = 1 << (r * 8 + f);
+            if inside || edges {
+                reached |= here;
+            }
+            if occ & here != 0 {
+                break;
+            }
             r += dr;
             f += df;
         }
-        // Drop the farthest square (the edge square) along this ray.
-        if squares.len() > 1 {
-            for &s in &squares[..squares.len() - 1] {
-                mask |= bit(s);
+        i += 1;
+    }
+    reached
+}
+
+/// The occupancy that matters for a slider on `square`.
+const fn relevant_mask(square: u8, dirs: &[usize; 4]) -> Bitboard {
+    walk(square, 0, dirs, false)
+}
+
+const fn build_sliders() -> Sliders {
+    const NONE: Magic = Magic { mask: 0, magic: 0, shift: 0, start: 0 };
+    let mut s = Sliders { rook: [NONE; 64], bishop: [NONE; 64], attacks: [0; ROOK_SETS + BISHOP_SETS] };
+    let mut start = 0;
+    let mut i = 0;
+    while i < 128 {
+        let square = i % 64;
+        let (dirs, magic) = if i < 64 { (&ROOK_DIRS, ROOK_MAGICS[square]) } else { (&BISHOP_DIRS, BISHOP_MAGICS[square]) };
+        let mask = relevant_mask(square as u8, dirs);
+        let shift = 64 - mask.count_ones();
+        // every subset of the mask in turn
+        let mut occ: Bitboard = 0;
+        loop {
+            let slot = start + (occ.wrapping_mul(magic) >> shift) as usize;
+            let attacks = walk(square as u8, occ, dirs, true);
+            assert!(s.attacks[slot] == 0 || s.attacks[slot] == attacks, "bad magic number");
+            s.attacks[slot] = attacks;
+            occ = occ.wrapping_sub(mask) & mask;
+            if occ == 0 {
+                break;
             }
         }
+        let entry = Magic { mask, magic, shift, start: start as u32 };
+        if i < 64 {
+            s.rook[square] = entry;
+        } else {
+            s.bishop[square] = entry;
+        }
+        start += 1 << mask.count_ones();
+        i += 1;
     }
-    mask
+    assert!(start == ROOK_SETS + BISHOP_SETS);
+    s
 }
 
 const fn dir_delta(dir: usize) -> (i32, i32) {
@@ -404,78 +438,21 @@ const BISHOP_MAGICS: [u64; 64] = [
     0x0000140010020210, 0x2864160811012200, 0x2060080841082A17, 0xA010041108003100,
 ];
 
-/// Build one square's attack table from its baked-in magic number. No
-/// search happens here: `magic` is already known-good, so this is a
-/// single Carry-Rippler pass over the ~2^bits occupancy subsets (at most
-/// 4096 for a rook on an open file/rank, far fewer on average), each
-/// costing one reference ray-scan and one store. In debug builds this
-/// also verifies there are no index collisions, so a stale constant (e.g.
-/// after an edit to the ray tables) fails loudly in tests instead of
-/// silently producing wrong attacks.
-fn build_magic_entry(square: u8, dirs: &[usize; 4], magic: u64) -> MagicEntry {
-    let mask = relevant_mask(square, dirs);
-    let bits = popcount(mask);
-    let shift = 64 - bits;
-    let size = 1usize << bits;
-
-    let mut attacks = vec![0 as Bitboard; size];
-    #[cfg(debug_assertions)]
-    let mut filled = vec![false; size];
-
-    let mut subset: Bitboard = 0;
-    loop {
-        let idx = ((subset.wrapping_mul(magic)) >> shift) as usize;
-        let att = sliding_attacks_ray_scan(square, subset, dirs);
-
-        #[cfg(debug_assertions)]
-        {
-            if filled[idx] {
-                debug_assert_eq!(
-                    attacks[idx], att,
-                    "stale/invalid baked magic for square {square}: index collision"
-                );
-            }
-            filled[idx] = true;
-        }
-        attacks[idx] = att;
-
-        subset = subset.wrapping_sub(mask) & mask;
-        if subset == 0 {
-            break;
-        }
-    }
-
-    MagicEntry {
-        mask,
-        magic,
-        shift,
-        attacks,
-    }
-}
-
-fn build_magic_tables() -> MagicTables {
-    let mut rook = Vec::with_capacity(64);
-    let mut bishop = Vec::with_capacity(64);
-    for s in 0..64u8 {
-        rook.push(build_magic_entry(s, &ROOK_DIRS, ROOK_MAGICS[s as usize]));
-        bishop.push(build_magic_entry(s, &BISHOP_DIRS, BISHOP_MAGICS[s as usize]));
-    }
-
-    MagicTables { rook, bishop }
+#[inline(always)]
+fn look_up(m: &Magic, occ: Bitboard) -> Bitboard {
+    let slot = m.start as usize + ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
+    // SAFETY: the shift leaves as many bits as the square has entries.
+    unsafe { *SLIDERS.attacks.get_unchecked(slot) }
 }
 
 #[inline(always)]
 pub fn rook_attacks(square: u8, occ: Bitboard) -> Bitboard {
-    let e = &magic_tables().rook[square as usize];
-    let idx = (((occ & e.mask).wrapping_mul(e.magic)) >> e.shift) as usize;
-    e.attacks[idx]
+    look_up(&SLIDERS.rook[square as usize & 63], occ)
 }
 
 #[inline(always)]
 pub fn bishop_attacks(square: u8, occ: Bitboard) -> Bitboard {
-    let e = &magic_tables().bishop[square as usize];
-    let idx = (((occ & e.mask).wrapping_mul(e.magic)) >> e.shift) as usize;
-    e.attacks[idx]
+    look_up(&SLIDERS.bishop[square as usize & 63], occ)
 }
 
 #[inline(always)]
@@ -498,19 +475,33 @@ pub fn pawn_attacks(color_is_white: bool, square: u8) -> Bitboard {
     RAY_TABLES.pawn_attacks[if color_is_white { 0 } else { 1 }][square as usize]
 }
 
+static BETWEEN: [[Bitboard; 64]; 64] = {
+    let mut table = [[0; 64]; 64];
+    let mut a = 0;
+    while a < 64 {
+        let mut dir = 0;
+        while dir < 8 {
+            let (dr, df) = dir_delta(dir);
+            let (mut r, mut f) = ((a / 8) as i32 + dr, (a % 8) as i32 + df);
+            let mut passed = 0;
+            while r >= 0 && r < 8 && f >= 0 && f < 8 {
+                table[a][(r * 8 + f) as usize] = passed;
+                passed |= 1 << (r * 8 + f);
+                r += dr;
+                f += df;
+            }
+            dir += 1;
+        }
+        a += 1;
+    }
+    table
+};
+
 /// Squares strictly between `a` and `b` along a straight/diagonal line, or
 /// 0 if they are not aligned. Used for check-block masks.
+#[inline(always)]
 pub fn ray_between(a: u8, b: u8) -> Bitboard {
-    for &dir in ROOK_DIRS.iter().chain(BISHOP_DIRS.iter()) {
-        let ray = RAY_TABLES.rays[dir][a as usize];
-        if ray & bit(b) != 0 {
-            // ray from a in this dir includes b; the "between" squares are
-            // the ray from a up to (excluding) b.
-            let beyond_b = RAY_TABLES.rays[dir][b as usize];
-            return ray & !beyond_b & !bit(b);
-        }
-    }
-    0
+    BETWEEN[a as usize & 63][b as usize & 63]
 }
 
 #[cfg(test)]

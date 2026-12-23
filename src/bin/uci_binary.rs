@@ -1,37 +1,48 @@
-use wizardbot_engine::search::{GO_TOKEN, QUIT, STOP_FLAG};
-use wizardbot_engine::uci::{EngineState, handle_uci_line};
 use std::io::{self, BufRead};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc;
+use wizardbot_engine::uci::{handle_uci_line, EngineState};
 
 fn main() {
     let mut engine = EngineState::new();
+    let print = |s: &str| println!("{s}");
+    // `bench [depth]` as arguments: only that
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|a| a == "bench") {
+        handle_uci_line(&mut engine, &arguments.join(" "), print);
+        return;
+    }
+
+    let signals = engine.signals.clone();
     let (tx, rx) = mpsc::channel::<String>();
     // Read stdin on its own thread so `stop` also reaches a search that is
     // still running on this one.
     std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
+        let mut searches = 0;
+        for line in io::stdin().lock().split(b'\n') {
             let Ok(line) = line else { break };
-            if line.trim() == "stop" {
-                STOP_FLAG.store(true, Ordering::SeqCst);
-                GO_TOKEN.fetch_add(1, Ordering::SeqCst);
-            } else if line.trim() == "ponderhit" {
-                wizardbot_engine::search::ponderhit();
-            } else {
-                if line.trim() == "quit" {
-                    QUIT.store(true, Ordering::SeqCst);
+            let line = String::from_utf8_lossy(&line).into_owned();
+            match line.split_whitespace().next() {
+                Some("stop") => signals.stop.store(searches, SeqCst),
+                Some("ponderhit") => signals.ponderhit.store(searches, SeqCst),
+                Some("isready") if signals.ended.load(SeqCst) < searches => {
+                    println!("readyok");
+                    continue;
                 }
-                if tx.send(line).is_err() {
+                Some("quit") => {
+                    signals.stop.store(searches, SeqCst);
                     break;
                 }
+                Some("go" | "bench") => searches += 1,
+                _ => {}
+            }
+            if tx.send(line).is_err() {
+                break;
             }
         }
-        QUIT.store(true, Ordering::SeqCst);
+        signals.quit.store(true, SeqCst);
     });
     for line in rx {
-        if line.trim() == "quit" {
-            break;
-        }
-        handle_uci_line(&mut engine, &line, |s: &str| { println!("{}", s); });
+        handle_uci_line(&mut engine, &line, print);
     }
 }

@@ -1,6 +1,5 @@
 use crate::bitboard::*;
 use crate::position::*;
-use crate::search::params::SEE_PIN;
 
 /// Attackers of `square` by `attacker_color`, given an (optionally
 /// overridden) occupancy bitboard. This is the single function used for
@@ -39,180 +38,23 @@ pub fn is_in_check(pos: &Position, color: Color) -> bool {
     attackers_of(pos, color.opponent(), ksq, pos.occ_all) != 0
 }
 
-/// Per-node cache of "which squares would a piece of type X moving there
-/// deliver a *direct* check from" — computed once per node instead of
-/// recomputed from scratch inside `gives_check()` for every candidate move
-/// at that node. Mirrors Reckless's `checking_squares[piece_type]` table:
-/// a plain attack computation from the enemy king's square against the
-/// *current* (pre-move) occupancy.
-///
-/// This is deliberately an approximation — occupancy at `from` hasn't been
-/// cleared yet, so a slider whose own vacated square lies on the ray to the
-/// king can produce a false negative here. That's fine: `gives_check()`
-/// below only trusts a `true` from this table and always falls back to the
-/// full computation on `false`, so the approximation can never produce a
-/// *wrong* answer — only a slower path for the cases it misses (Reckless
-/// documents ~90-95% direct-check accuracy for the equivalent table before
-/// falling through to a fuller check).
-#[derive(Clone, Copy)]
-pub struct CheckingSquares {
-    pub pawn: Bitboard,
-    pub knight: Bitboard,
-    pub bishop: Bitboard,
-    pub rook: Bitboard,
-    pub queen: Bitboard,
-    /// Our pieces that are the only thing between one of our sliders and
-    /// their king, i.e. the ones whose moves can discover a check.
-    pub blockers: Bitboard,
-}
-
-/// Computes `CheckingSquares` for `us.opponent()`'s king. Call this once
-/// per node and reuse the result across every `gives_check()` call for
-/// candidate moves considered at that node.
-pub fn compute_checking_squares(pos: &Position, us: Color) -> CheckingSquares {
-    let them = us.opponent();
-    let king_sq = pos.king_square[them.idx()];
-    let occ = pos.occ_all;
-    // Same "ask from the defender's perspective" trick attackers_of() uses.
-    let defender_is_white = us == Color::Black;
-    let mine = &pos.pieces[us.idx()];
-    let mut snipers = (rook_attacks(king_sq, 0) & (mine[PieceType::Rook as usize] | mine[PieceType::Queen as usize]))
-        | (bishop_attacks(king_sq, 0) & (mine[PieceType::Bishop as usize] | mine[PieceType::Queen as usize]));
-    let mut blockers = 0;
-    while snipers != 0 {
-        let s = pop_lsb(&mut snipers);
-        let between = ray_between(king_sq, s) & occ;
-        if between.count_ones() == 1 && between & pos.occ[us.idx()] != 0 {
-            blockers |= between;
+/// Every square a side attacks or defends.
+pub fn attacked_by(pos: &Position, color: Color) -> Bitboard {
+    let p = &pos.pieces[color.idx()];
+    let pawns = p[PieceType::Pawn as usize];
+    const A: Bitboard = 0x0101_0101_0101_0101;
+    let (left, right) = (pawns & !A, pawns & !(A << 7));
+    let mut all = if color == Color::White { left << 7 | right << 9 } else { left >> 9 | right >> 7 };
+    let mut each = |mut pieces: Bitboard, attacks: &dyn Fn(u8) -> Bitboard| {
+        while pieces != 0 {
+            all |= attacks(pop_lsb(&mut pieces));
         }
-    }
-    CheckingSquares {
-        blockers,
-        pawn: pawn_attacks(defender_is_white, king_sq),
-        knight: knight_attacks(king_sq),
-        bishop: bishop_attacks(king_sq, occ),
-        rook: rook_attacks(king_sq, occ),
-        queen: bishop_attacks(king_sq, occ) | rook_attacks(king_sq, occ),
-    }
-}
-
-/// Does making `m` (a legal move for `pos.side_to_move`) give check to the
-/// opponent? Answered without make_move/unmake_move: copies only the
-/// mover's own 6 piece bitboards (48 bytes) and patches that copy for the
-/// one piece that moved (or, for castling, the rook too), then reuses the
-/// same attack-union approach as `attackers_of` against the resulting
-/// occupancy. This covers direct checks (the moved piece now attacks the
-/// enemy king from `to`) and discovered checks (a *different* mover slider
-/// unmasked by `from` becoming vacant) in the same pass -- both are just
-/// "does anything in the adjusted bitboards attack the king square, given
-/// the adjusted occupancy." Existing callers that need this (LMP/futility
-/// pruning gates in negamax.rs, quiescence's checking-move filter) were
-/// previously make_move-ing the position just to find out, which is the
-/// exact thing pruning is trying to avoid paying for.
-pub fn gives_check(pos: &Position, m: Move, ctx: &CheckingSquares) -> bool {
-    let flag = m.flag();
-    let to = m.to_sq();
-    let moved_piece_type = if flag.is_promotion() { flag.promo_piece() } else { m.piece() };
-
-    // Fast path: O(1) lookup against the per-node table above. Covers
-    // direct checks -- including promotions, since we key off the
-    // post-move piece type -- without touching the board at all.
-    let direct = match moved_piece_type {
-        PieceType::Pawn => ctx.pawn & bit(to) != 0,
-        PieceType::Knight => ctx.knight & bit(to) != 0,
-        PieceType::Bishop => ctx.bishop & bit(to) != 0,
-        PieceType::Rook => ctx.rook & bit(to) != 0,
-        PieceType::Queen => ctx.queen & bit(to) != 0,
-        PieceType::King | PieceType::None => false,
     };
-    if direct {
-        return true;
-    }
-    // Without a discovered check, castling, en passant or a promotion
-    // (the pawn itself may have been blocking the new slider) the table above is exact.
-    if ctx.blockers & bit(m.from_sq()) == 0
-        && !flag.is_promotion()
-        && !matches!(flag, MoveFlag::KingCastle | MoveFlag::QueenCastle | MoveFlag::EpCapture)
-    {
-        return false;
-    }
-
-    // Slow path: everything the table can't (or, given its stale-occupancy
-    // approximation, might not) answer -- discovered checks of any piece
-    // type (including a king move unmasking a slider), en-passant
-    // discovered checks, and castling-rook checks.
-    gives_check_full(pos, m)
-}
-
-/// Full, always-correct check test: copies only the mover's own 6 piece
-/// bitboards (48 bytes) and patches that copy for the one piece that moved
-/// (or, for castling, the rook too), then reuses the same attack-union
-/// approach as `attackers_of` against the resulting occupancy. This covers
-/// direct checks and discovered checks (a *different* mover slider
-/// unmasked by `from` becoming vacant) in the same pass. `gives_check()`
-/// above only falls through to this when its O(1) table lookup can't
-/// already answer "yes".
-fn gives_check_full(pos: &Position, m: Move) -> bool {
-    let us = pos.side_to_move;
-    let them = us.opponent();
-    let king_sq = pos.king_square[them.idx()];
-    let from = m.from_sq();
-    let to = m.to_sq();
-    let flag = m.flag();
-
-    let mut occ = pos.occ_all;
-    occ &= !bit(from);
-    occ |= bit(to);
-
-    let mut mover = pos.pieces[us.idx()];
-
-    match flag {
-        MoveFlag::EpCapture => {
-            // The captured pawn sits beside `to`, not on it -- clear it too,
-            // since its removal can itself unmask a discovered check along
-            // the rank (the classic e.p.-discovered-check pattern).
-            occ &= !bit(sq(rank_of(from), file_of(to)));
-        }
-        MoveFlag::KingCastle | MoveFlag::QueenCastle => {
-            // The king's own move can't give check, but the rook's new
-            // square can (and routinely does, e.g. Rf1/Rd1 hitting a king
-            // on the same rank/file after castling) -- patch it in too.
-            let home_rank = rank_of(from);
-            let (rook_from, rook_to) = if flag == MoveFlag::KingCastle {
-                (sq(home_rank, 7), sq(home_rank, 5))
-            } else {
-                (sq(home_rank, 0), sq(home_rank, 3))
-            };
-            occ &= !bit(rook_from);
-            occ |= bit(rook_to);
-            mover[PieceType::Rook as usize] &= !bit(rook_from);
-            mover[PieceType::Rook as usize] |= bit(rook_to);
-        }
-        _ => {}
-    }
-
-    let moved_piece = if flag.is_promotion() { flag.promo_piece() } else { m.piece() };
-    mover[m.piece() as usize] &= !bit(from);
-    mover[moved_piece as usize] |= bit(to);
-
-    if knight_attacks(king_sq) & mover[PieceType::Knight as usize] != 0 {
-        return true;
-    }
-    // Same "look up pawn_attacks from the defender's perspective" trick
-    // `attackers_of` uses above, with `us` playing the attacker_color role.
-    let defender_is_white = us == Color::Black;
-    if pawn_attacks(defender_is_white, king_sq) & mover[PieceType::Pawn as usize] != 0 {
-        return true;
-    }
-    let rook_like = mover[PieceType::Rook as usize] | mover[PieceType::Queen as usize];
-    if rook_like != 0 && rook_attacks(king_sq, occ) & rook_like != 0 {
-        return true;
-    }
-    let bishop_like = mover[PieceType::Bishop as usize] | mover[PieceType::Queen as usize];
-    if bishop_like != 0 && bishop_attacks(king_sq, occ) & bishop_like != 0 {
-        return true;
-    }
-    false
+    let queens = p[PieceType::Queen as usize];
+    each(p[PieceType::Knight as usize], &knight_attacks);
+    each(p[PieceType::Bishop as usize] | queens, &|s| bishop_attacks(s, pos.occ_all));
+    each(p[PieceType::Rook as usize] | queens, &|s| rook_attacks(s, pos.occ_all));
+    all | king_attacks(pos.king_square[color.idx()])
 }
 
 struct GenContext {
@@ -258,110 +100,69 @@ fn compute_context(pos: &Position, us: Color) -> GenContext {
         0
     };
 
-    let mut pins = Pins { pinned: 0, lines: [(0, 0); 8], n: 0 };
-
-    let them_rook_like =
-        pos.pieces[them.idx()][PieceType::Rook as usize] | pos.pieces[them.idx()][PieceType::Queen as usize];
-    let them_bishop_like =
-        pos.pieces[them.idx()][PieceType::Bishop as usize] | pos.pieces[them.idx()][PieceType::Queen as usize];
-
-    for &dir in ROOK_DIRS.iter() {
-        scan_pin_dir(pos, us, ksq, dir, them_rook_like, &mut pins);
-    }
-    for &dir in BISHOP_DIRS.iter() {
-        scan_pin_dir(pos, us, ksq, dir, them_bishop_like, &mut pins);
-    }
-
-    GenContext {
-        checkmask,
-        pinned: pins.pinned,
-        pin_lines: pins.lines,
-        n_pins: pins.n,
-        num_checkers,
-    }
-}
-
-struct Pins {
-    pinned: Bitboard,
-    lines: [(u8, Bitboard); 8],
-    n: usize,
-}
-
-fn scan_pin_dir(pos: &Position, us: Color, ksq: u8, dir: usize, enemy_sliders_this_dir: Bitboard, pins: &mut Pins) {
-    let ray = RAY_TABLES.rays[dir][ksq as usize];
-    let occ_on_ray = ray & pos.occ_all;
-    if occ_on_ray == 0 {
-        return;
-    }
-    let first_sq = nearest_on_ray(ksq, dir, occ_on_ray);
-    let first_is_own = pos.occ[us.idx()] & bit(first_sq) != 0;
-    if !first_is_own {
-        return; // first piece is enemy or nothing pinned
-    }
-    // find next occupied square beyond first_sq along the same ray
-    let ray_beyond = RAY_TABLES.rays[dir][first_sq as usize];
-    let occ_beyond = ray_beyond & pos.occ_all;
-    if occ_beyond == 0 {
-        return;
-    }
-    let second_sq = nearest_on_ray(first_sq, dir, occ_beyond);
-    if enemy_sliders_this_dir & bit(second_sq) != 0 {
-        pins.pinned |= bit(first_sq);
-        // legal destinations for the pinned piece: the ray from king through
-        // pinner (inclusive of pinner), i.e. (ray from ksq in dir) minus
-        // (ray beyond the pinner).
-        let ray_beyond_pinner = RAY_TABLES.rays[dir][second_sq as usize];
-        pins.lines[pins.n] = (first_sq, ray & !ray_beyond_pinner);
-        pins.n += 1;
-    }
-}
-
-#[inline]
-fn nearest_on_ray(from: u8, dir: usize, occ_on_ray: Bitboard) -> u8 {
-    match dir {
-        DIR_N | DIR_E | DIR_NE | DIR_NW => occ_on_ray.trailing_zeros() as u8,
-        _ => {
-            let _ = from;
-            63 - occ_on_ray.leading_zeros() as u8
+    let mut ctx = GenContext { checkmask, pinned: 0, pin_lines: [(0, 0); 8], n_pins: 0, num_checkers };
+    // whatever would attack the king if none of our pieces stood there
+    let theirs = &pos.pieces[them.idx()];
+    let their_occ = pos.occ[them.idx()];
+    let mut snipers = rook_attacks(ksq, their_occ) & (theirs[PieceType::Rook as usize] | theirs[PieceType::Queen as usize])
+        | bishop_attacks(ksq, their_occ) & (theirs[PieceType::Bishop as usize] | theirs[PieceType::Queen as usize]);
+    while snipers != 0 {
+        let s = pop_lsb(&mut snipers);
+        let line = ray_between(ksq, s);
+        let blockers = line & pos.occ_all;
+        if blockers.count_ones() == 1 {
+            ctx.pinned |= blockers;
+            ctx.pin_lines[ctx.n_pins] = (blockers.trailing_zeros() as u8, line | bit(s));
+            ctx.n_pins += 1;
         }
     }
+    ctx
 }
 
 /// Generate all legal moves for the side to move into `list`.
 pub fn generate_legal_moves(pos: &Position, list: &mut MoveList) {
-    generate::<false>(pos, list);
+    generate::<ALL_MOVES>(pos, list);
 }
 
 /// Captures, en passant and queen promotions only. Not meant for positions
 /// where the side to move is in check.
 pub fn generate_legal_captures(pos: &Position, list: &mut MoveList) {
-    generate::<true>(pos, list);
+    generate::<NOISY>(pos, list);
 }
 
-fn generate<const CAPTURES: bool>(pos: &Position, list: &mut MoveList) {
+/// The rest: no captures, but promotions to less than a queen.
+pub fn generate_legal_quiets(pos: &Position, list: &mut MoveList) {
+    generate::<QUIET>(pos, list);
+}
+
+const ALL_MOVES: u8 = 0;
+const NOISY: u8 = 1;
+const QUIET: u8 = 2;
+
+fn generate<const KIND: u8>(pos: &Position, list: &mut MoveList) {
     let us = pos.side_to_move;
     let them = us.opponent();
     let ctx = compute_context(pos, us);
 
     // King moves (always generated; not filtered by checkmask/pins)
-    gen_king_moves::<CAPTURES>(pos, us, them, list);
+    gen_king_moves::<KIND>(pos, us, them, list);
 
     if ctx.num_checkers >= 2 {
         return; // double check: only king moves are legal
     }
 
-    gen_pawn_moves::<CAPTURES>(pos, us, &ctx, list);
-    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Knight, &ctx, list, |sq, _occ| knight_attacks(sq));
-    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Bishop, &ctx, list, |sq, occ| bishop_attacks(sq, occ));
-    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Rook, &ctx, list, |sq, occ| rook_attacks(sq, occ));
-    gen_piece_moves::<CAPTURES, _>(pos, us, PieceType::Queen, &ctx, list, |sq, occ| queen_attacks(sq, occ));
+    gen_pawn_moves::<KIND>(pos, us, &ctx, list);
+    gen_piece_moves::<KIND, _>(pos, us, PieceType::Knight, &ctx, list, |sq, _occ| knight_attacks(sq));
+    gen_piece_moves::<KIND, _>(pos, us, PieceType::Bishop, &ctx, list, |sq, occ| bishop_attacks(sq, occ));
+    gen_piece_moves::<KIND, _>(pos, us, PieceType::Rook, &ctx, list, |sq, occ| rook_attacks(sq, occ));
+    gen_piece_moves::<KIND, _>(pos, us, PieceType::Queen, &ctx, list, |sq, occ| queen_attacks(sq, occ));
 
-    if !CAPTURES && ctx.num_checkers == 0 {
+    if KIND != NOISY && ctx.num_checkers == 0 {
         gen_castling(pos, us, them, list);
     }
 }
 
-fn gen_piece_moves<const CAPTURES: bool, F: Fn(u8, Bitboard) -> Bitboard>(
+fn gen_piece_moves<const KIND: u8, F: Fn(u8, Bitboard) -> Bitboard>(
     pos: &Position,
     us: Color,
     pt: PieceType,
@@ -373,8 +174,10 @@ fn gen_piece_moves<const CAPTURES: bool, F: Fn(u8, Bitboard) -> Bitboard>(
     while bb != 0 {
         let from = pop_lsb(&mut bb);
         let mut targets = attacks_fn(from, pos.occ_all) & !pos.occ[us.idx()] & ctx.checkmask;
-        if CAPTURES {
+        if KIND == NOISY {
             targets &= pos.occ[us.opponent().idx()];
+        } else if KIND == QUIET {
+            targets &= !pos.occ_all;
         }
         targets &= ctx.pin_mask(from);
         let mut t = targets;
@@ -387,12 +190,14 @@ fn gen_piece_moves<const CAPTURES: bool, F: Fn(u8, Bitboard) -> Bitboard>(
     }
 }
 
-fn gen_king_moves<const CAPTURES: bool>(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
+fn gen_king_moves<const KIND: u8>(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
     let ksq = pos.king_square[us.idx()];
     let occ_without_king = pos.occ_all & !bit(ksq);
     let mut targets = king_attacks(ksq) & !pos.occ[us.idx()];
-    if CAPTURES {
+    if KIND == NOISY {
         targets &= pos.occ[them.idx()];
+    } else if KIND == QUIET {
+        targets &= !pos.occ_all;
     }
     let mut t = targets;
     while t != 0 {
@@ -449,7 +254,7 @@ fn gen_castling(pos: &Position, us: Color, them: Color, list: &mut MoveList) {
     }
 }
 
-fn gen_pawn_moves<const CAPTURES: bool>(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveList) {
+fn gen_pawn_moves<const KIND: u8>(pos: &Position, us: Color, ctx: &GenContext, list: &mut MoveList) {
     let is_white = us == Color::White;
     let them = us.opponent();
     let mut pawns = pos.pieces[us.idx()][PieceType::Pawn as usize];
@@ -470,14 +275,18 @@ fn gen_pawn_moves<const CAPTURES: bool>(pos: &Position, us: Color, ctx: &GenCont
             let one = one_sq as u8;
             if pos.occ_all & bit(one) == 0 {
                 if ctx.checkmask & bit(one) != 0 && pin_ok(one) {
-                    if !CAPTURES {
+                    if KIND == QUIET && rank_of(one) == promo_rank {
+                        for f in [MoveFlag::PromoR, MoveFlag::PromoB, MoveFlag::PromoN] {
+                            list.push(Move::new(from, one, f, PieceType::Pawn, PieceType::None));
+                        }
+                    } else if KIND != NOISY {
                         push_pawn_move(list, from, one, promo_rank, false, PieceType::None);
                     } else if rank_of(one) == promo_rank {
                         list.push(Move::new(from, one, MoveFlag::PromoQ, PieceType::Pawn, PieceType::None));
                     }
                 }
                 // Double push
-                if !CAPTURES && from_rank == start_rank {
+                if KIND != NOISY && from_rank == start_rank {
                     let two_sq = one_sq + push_dir;
                     if (0..64).contains(&two_sq) {
                         let two = two_sq as u8;
@@ -490,6 +299,10 @@ fn gen_pawn_moves<const CAPTURES: bool>(pos: &Position, us: Color, ctx: &GenCont
                     }
                 }
             }
+        }
+
+        if KIND == QUIET {
+            continue;
         }
 
         // Captures (incl. promotions)
@@ -561,156 +374,278 @@ fn push_pawn_move(list: &mut MoveList, from: u8, to: u8, promo_rank: u8, is_capt
     }
 }
 
-/// Static Exchange Evaluation for a capture (or en passant) move: simulates
-/// the full capture sequence on `to` (attacker least-valuable-first on both
-/// sides, using bitboard x-ray re-scans via `attackers_of` so sliders
-/// revealed behind removed blockers are picked up automatically) and
-/// returns the net material result for the side making `m`, in centipawns.
-/// Returns 0 for non-capture moves.
-pub fn see(pos: &Position, m: Move) -> i32 {
-    if !m.flag().is_capture() {
-        return 0;
+/// The legal move a hash table entry stands for, if it is one here: with a
+/// colliding key it can be anything.
+pub fn legal_move(pos: &Position, code: u16) -> Option<Move> {
+    if code >> 12 > MoveFlag::PromoCaptureQ as u16 {
+        return None;
     }
-    let to = m.to_sq();
-    let from = m.from_sq();
-
-    let mut occ = pos.occ_all;
-    occ &= !bit(from);
-    if m.flag() == MoveFlag::EpCapture {
-        let ep_cap_sq = sq(rank_of(from), file_of(to));
-        occ &= !bit(ep_cap_sq);
+    let bare = Move(code as u32);
+    let (from, to, flag) = (bare.from_sq(), bare.to_sq(), bare.flag());
+    let us = pos.side_to_move;
+    let them = us.opponent();
+    let (color, piece) = pos.piece_at(from)?;
+    if color != us {
+        return None;
     }
-
-    // gain[0] = value of whatever `m` captures on `to`.
-    let mut gain = [0i32; 32];
-    gain[0] = if m.flag() == MoveFlag::EpCapture {
-        piece_value(PieceType::Pawn)
-    } else {
-        piece_value(m.captured())
+    let target = pos.piece_at(to);
+    let captured = match (flag.is_capture(), flag == MoveFlag::EpCapture) {
+        (_, true) => PieceType::Pawn,
+        (true, _) => target.filter(|t| t.0 == them && t.1 != PieceType::King)?.1,
+        _ if target.is_some() => return None,
+        _ => PieceType::None,
     };
-
-    // Value of the piece that now sits on `to` (the mover) - the next
-    // thing that could be recaptured.
-    let mut moving_value = piece_value(m.piece());
-    let mut side = pos.side_to_move.opponent();
-    let mut depth = 0usize;
-
-    loop {
-        let attackers = attackers_of(pos, side, to, occ) & occ;
-        if attackers == 0 || depth >= 31 {
-            break;
+    let m = Move::new(from, to, flag, piece, captured);
+    let occ = pos.occ_all;
+    if matches!(flag, MoveFlag::KingCastle | MoveFlag::QueenCastle) {
+        let mut list = MoveList::new();
+        gen_castling(pos, us, them, &mut list);
+        return list.as_slice().contains(&m).then_some(m);
+    }
+    let mut after = (occ ^ bit(from)) | bit(to);
+    if piece == PieceType::Pawn {
+        let white = us == Color::White;
+        let last_rank = rank_of(to) == if white { 7 } else { 0 };
+        if flag.is_promotion() != last_rank {
+            return None;
         }
-        // Least valuable attacker of `side`: PIECE_TYPES is already in
-        // ascending value order with King last, so King is only ever
-        // "used" once nothing cheaper remains.
-        let mut next: Option<(PieceType, u8)> = None;
-        for &pt in PIECE_TYPES.iter() {
-            let bb = attackers & pos.pieces[side.idx()][pt as usize];
-            if bb != 0 {
-                next = Some((pt, bb.trailing_zeros() as u8));
-                break;
+        if flag == MoveFlag::EpCapture {
+            if pos.ep_square != Some(to) || pawn_attacks(white, from) & bit(to) == 0 {
+                return None;
+            }
+            after ^= bit(sq(rank_of(from), file_of(to)));
+        } else if flag.is_capture() {
+            if pawn_attacks(white, from) & bit(to) == 0 {
+                return None;
+            }
+        } else {
+            let step = if white { 8 } else { -8 };
+            let steps = if flag == MoveFlag::DoublePawnPush { 2 } else { 1 };
+            if to as i32 != from as i32 + step * steps {
+                return None;
+            }
+            if steps == 2 && (rank_of(from) != if white { 1 } else { 6 } || occ & bit((from as i32 + step) as u8) != 0) {
+                return None;
             }
         }
-        let (attacker_pt, attacker_sq) = match next {
-            Some(v) => v,
-            None => break,
+    } else {
+        if !matches!(flag, MoveFlag::Quiet | MoveFlag::Capture) {
+            return None;
+        }
+        let reach = match piece {
+            PieceType::Knight => knight_attacks(from),
+            PieceType::Bishop => bishop_attacks(from, occ),
+            PieceType::Rook => rook_attacks(from, occ),
+            PieceType::Queen => queen_attacks(from, occ),
+            _ => king_attacks(from),
         };
-
-        depth += 1;
-        gain[depth] = moving_value - gain[depth - 1];
-        // Standard SEE pruning: if neither side would continue the swap
-        // from here, the remaining terms can't change the unwound result.
-        if (-gain[depth - 1]).max(gain[depth]) < 0 {
-            break;
+        if reach & bit(to) == 0 {
+            return None;
         }
-
-        occ &= !bit(attacker_sq);
-        moving_value = piece_value(attacker_pt);
-        side = side.opponent();
     }
-
-    while depth > 0 {
-        gain[depth - 1] = -((-gain[depth - 1]).max(gain[depth]));
-        depth -= 1;
-    }
-    gain[0]
+    // our king must not hang afterwards; what we just took is gone
+    let king = if piece == PieceType::King { to } else { pos.king_square[us.idx()] };
+    let gone = after ^ bit(to);
+    (attackers_of(pos, them, king, after) & gone == 0).then_some(m)
 }
 
-/// Pieces of `color` that are pinned to their king, and what pins them.
-fn pins_on(pos: &Position, color: Color) -> (Bitboard, Bitboard) {
-    let ksq = pos.king_square[color.idx()];
-    let theirs = &pos.pieces[color.opponent().idx()];
-    let mut snipers = (rook_attacks(ksq, 0) & (theirs[PieceType::Rook as usize] | theirs[PieceType::Queen as usize]))
-        | (bishop_attacks(ksq, 0) & (theirs[PieceType::Bishop as usize] | theirs[PieceType::Queen as usize]));
-    let (mut pinned, mut pinners) = (0, 0);
-    while snipers != 0 {
-        let s = pop_lsb(&mut snipers);
-        let between = ray_between(ksq, s) & pos.occ_all;
-        if between.count_ones() == 1 && between & pos.occ[color.idx()] != 0 {
-            pinned |= between;
-            pinners |= bit(s);
-        }
-    }
-    (pinned, pinners)
+/// What it takes to give check in a position, for the side to move.
+pub struct CheckSquares {
+    king: u8,
+    /// Squares from which a piece of each type attacks the king.
+    pub direct: [Bitboard; 6],
+    /// Own pieces that keep a slider of ours from attacking the king.
+    screens: Bitboard,
 }
 
-/// Does `m` win at least `threshold` centipawns once all recaptures on the
-/// target square are played out? Works for quiet moves too.
-pub fn see_ge(pos: &Position, m: Move, threshold: i32) -> bool {
-    let flag = m.flag();
-    if flag.is_promotion() || matches!(flag, MoveFlag::EpCapture | MoveFlag::KingCastle | MoveFlag::QueenCastle) {
-        return threshold <= 0;
-    }
-    let from = m.from_sq();
-    let to = m.to_sq();
-    let mut swap = if flag.is_capture() { piece_value(m.captured()) } else { 0 } - threshold;
-    if swap < 0 {
-        return false;
-    }
-    swap = piece_value(m.piece()) - swap;
-    if swap <= 0 {
-        return true;
+impl CheckSquares {
+    pub fn new(pos: &Position) -> Self {
+        let us = pos.side_to_move;
+        let king = pos.king_square[us.opponent().idx()];
+        let (straight, diagonal) = (rook_attacks(king, pos.occ_all), bishop_attacks(king, pos.occ_all));
+        let own = &pos.pieces[us.idx()];
+        let queens = own[PieceType::Queen as usize];
+        let their_occ = pos.occ[us.opponent().idx()];
+        let mut sliders = rook_attacks(king, their_occ) & (own[PieceType::Rook as usize] | queens)
+            | bishop_attacks(king, their_occ) & (own[PieceType::Bishop as usize] | queens);
+        let mut screens = 0;
+        while sliders != 0 {
+            let between = ray_between(king, pop_lsb(&mut sliders)) & pos.occ_all;
+            if between.count_ones() == 1 {
+                screens |= between;
+            }
+        }
+        let pawns = pawn_attacks(us == Color::Black, king);
+        CheckSquares { king, direct: [pawns, knight_attacks(king), diagonal, straight, straight | diagonal, 0], screens }
     }
 
-    let mut occ = (pos.occ_all & !bit(from)) | bit(to);
-    let mut side = pos.side_to_move;
-    let mut result = true;
-    let mut pins = [None; 2];
-    loop {
-        side = side.opponent();
-        let mut attackers = attackers_of(pos, side, to, occ) & occ & !bit(to);
-        if attackers == 0 {
-            break;
+    #[inline]
+    pub fn is_check(&self, pos: &Position, m: Move) -> bool {
+        let (from, to, flag) = (m.from_sq(), m.to_sq(), m.flag());
+        if matches!(flag, MoveFlag::Quiet | MoveFlag::Capture | MoveFlag::DoublePawnPush) {
+            if self.direct[m.piece() as usize] & bit(to) != 0 {
+                return true;
+            }
+            // stepping aside, not along the line
+            return self.screens & bit(from) != 0
+                && ray_between(self.king, from) & bit(to) == 0
+                && ray_between(self.king, to) & bit(from) == 0;
         }
-        if SEE_PIN.get() != 0 {
-            // a pinned piece can't take part while its pinner stands
-            let (pinned, pinners) = *pins[side.idx()].get_or_insert_with(|| pins_on(pos, side));
-            if pinners & occ != 0 {
-                attackers &= !pinned;
-                if attackers == 0 {
-                    break;
+        self.is_check_by_special_move(pos, m)
+    }
+
+    /// Castling, promotions and en passant change more than two squares or
+    /// the piece itself: look at the board afterwards.
+    #[cold]
+    fn is_check_by_special_move(&self, pos: &Position, m: Move) -> bool {
+        let (from, to, us) = (m.from_sq(), m.to_sq(), pos.side_to_move.idx());
+        let mut occ = pos.occ_all & !bit(from) | bit(to);
+        let mut straight = pos.pieces[us][PieceType::Rook as usize] | pos.pieces[us][PieceType::Queen as usize];
+        let mut diagonal = pos.pieces[us][PieceType::Bishop as usize] | pos.pieces[us][PieceType::Queen as usize];
+        match m.flag() {
+            MoveFlag::KingCastle => {
+                occ = occ & !bit(to + 1) | bit(to - 1);
+                straight = straight & !bit(to + 1) | bit(to - 1);
+            }
+            MoveFlag::QueenCastle => {
+                occ = occ & !bit(to - 2) | bit(to + 1);
+                straight = straight & !bit(to - 2) | bit(to + 1);
+            }
+            MoveFlag::EpCapture => {
+                occ &= !bit(sq(rank_of(from), file_of(to)));
+                if self.direct[PieceType::Pawn as usize] & bit(to) != 0 {
+                    return true;
                 }
             }
+            flag => match flag.promo_piece() {
+                PieceType::Knight if knight_attacks(to) & bit(self.king) != 0 => return true,
+                PieceType::Bishop => diagonal |= bit(to),
+                PieceType::Rook => straight |= bit(to),
+                PieceType::Queen => {
+                    straight |= bit(to);
+                    diagonal |= bit(to);
+                }
+                _ => {}
+            },
         }
-        result = !result;
-        // least valuable attacker first
-        let (pt, bb) = PIECE_TYPES
-            .iter()
-            .map(|&pt| (pt, attackers & pos.pieces[side.idx()][pt as usize]))
-            .find(|&(_, bb)| bb != 0)
-            .unwrap();
-        if pt == PieceType::King {
-            // the king may only recapture if nothing can take it back
-            let defended = attackers_of(pos, side.opponent(), to, occ) & occ & !bit(to) != 0;
-            return if defended { !result } else { result };
-        }
-        swap = piece_value(pt) - swap;
-        if swap < result as i32 {
-            break;
-        }
-        occ &= !(bb & bb.wrapping_neg());
+        rook_attacks(self.king, occ) & straight | bishop_attacks(self.king, occ) & diagonal != 0
     }
-    result
+}
+
+/// Captures on one square, both sides always taking with their cheapest piece.
+/// Pins are ignored.
+struct Exchange<'a> {
+    pos: &'a Position,
+    square: u8,
+    occupied: Bitboard,
+    attackers: Bitboard,
+}
+
+impl<'a> Exchange<'a> {
+    /// The exchange that follows a move.
+    fn after(pos: &'a Position, m: Move) -> Self {
+        let square = m.to_sq();
+        let mut occupied = pos.occ_all & !bit(m.from_sq()) | bit(square);
+        if m.flag() == MoveFlag::EpCapture {
+            occupied &= !bit(sq(rank_of(m.from_sq()), file_of(square)));
+        }
+        let attackers = attackers_of(pos, Color::White, square, occupied) | attackers_of(pos, Color::Black, square, occupied);
+        Exchange { pos, square, occupied, attackers }
+    }
+
+    /// The piece `side` takes with next, if it can.
+    #[inline]
+    fn next(&mut self, side: Color) -> Option<PieceType> {
+        self.attackers &= self.occupied;
+        let own = self.attackers & self.pos.occ[side.idx()];
+        if own == 0 {
+            return None;
+        }
+        let pieces = &self.pos.pieces;
+        let piece = PIECE_TYPES.into_iter().find(|&p| own & pieces[side.idx()][p as usize] != 0)?;
+        if piece == PieceType::King && own != self.attackers {
+            return None;
+        }
+        let taker = own & pieces[side.idx()][piece as usize];
+        self.occupied ^= taker & taker.wrapping_neg();
+        // whoever stood behind it can take now
+        let queens = pieces[0][PieceType::Queen as usize] | pieces[1][PieceType::Queen as usize];
+        if matches!(piece, PieceType::Pawn | PieceType::Bishop | PieceType::Queen) {
+            let bishops = pieces[0][PieceType::Bishop as usize] | pieces[1][PieceType::Bishop as usize];
+            self.attackers |= bishop_attacks(self.square, self.occupied) & (bishops | queens);
+        }
+        if matches!(piece, PieceType::Rook | PieceType::Queen) {
+            let rooks = pieces[0][PieceType::Rook as usize] | pieces[1][PieceType::Rook as usize];
+            self.attackers |= rook_attacks(self.square, self.occupied) & (rooks | queens);
+        }
+        Some(piece)
+    }
+}
+
+/// What a move wins at once, and the piece it leaves on the target square.
+#[inline]
+pub fn first_step(m: Move) -> (i32, PieceType) {
+    let won = piece_value(m.captured());
+    if m.flag().is_promotion() {
+        let new = m.flag().promo_piece();
+        (won + piece_value(new) - piece_value(PieceType::Pawn), new)
+    } else {
+        (won, m.piece())
+    }
+}
+
+/// Material the move wins or loses once the exchange on its target square is
+/// over; either side may stop when it likes.
+pub fn see(pos: &Position, m: Move) -> i32 {
+    if matches!(m.flag(), MoveFlag::KingCastle | MoveFlag::QueenCastle) {
+        return 0;
+    }
+    let (won, mut standing) = first_step(m);
+    let mut exchange = Exchange::after(pos, m);
+    let mut side = pos.side_to_move.opponent();
+    let mut gains = [0; 32];
+    let mut n = 0;
+    while let Some(piece) = exchange.next(side) {
+        gains[n] = piece_value(standing);
+        n += 1;
+        standing = piece;
+        side = side.opponent();
+    }
+    let answer = gains[..n].iter().rev().fold(0, |rest, gain| (gain - rest).max(0));
+    won - answer
+}
+
+/// Whether `see` would be at least `threshold`, for less work.
+pub fn see_ge(pos: &Position, m: Move, threshold: i32) -> bool {
+    if matches!(m.flag(), MoveFlag::KingCastle | MoveFlag::QueenCastle) {
+        return threshold <= 0;
+    }
+    let (won, mut standing) = first_step(m);
+    // how far we are above the threshold as long as nobody takes
+    let mut ahead = won - threshold;
+    if ahead < 0 {
+        return false;
+    }
+    if ahead >= piece_value(standing) {
+        return true;
+    }
+    let mut exchange = Exchange::after(pos, m);
+    let them = pos.side_to_move.opponent();
+    loop {
+        let Some(piece) = exchange.next(them) else { return true };
+        ahead -= piece_value(standing);
+        standing = piece;
+        // not even taking back for free would help
+        if ahead + piece_value(standing) < 0 {
+            return false;
+        }
+        let Some(piece) = exchange.next(them.opponent()) else { return false };
+        ahead += piece_value(standing);
+        standing = piece;
+        if ahead >= piece_value(standing) {
+            return true;
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -763,6 +698,95 @@ mod tests {
 
     use super::*;
 
+    /// Random games, calling `check` on every position.
+    fn wander(mut check: impl FnMut(&Position, &[Move])) {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for game in 0..400 {
+            let fen = ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "8/PPPk4/8/8/8/8/4Kppp/8 w - - 0 1", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"][game % 4];
+            let mut pos = Position::from_fen(fen).unwrap();
+            for _ in 0..120 {
+                let mut list = MoveList::new();
+                generate_legal_moves(&pos, &mut list);
+                check(&pos, list.as_slice());
+                if list.count == 0 {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                pos.make_move(list.as_slice()[seed as usize % list.count]);
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_and_noisy_moves_make_up_all_moves() {
+        wander(|pos, all| {
+            if is_in_check(pos, pos.side_to_move) {
+                return;
+            }
+            let (mut noisy, mut quiet) = (MoveList::new(), MoveList::new());
+            generate_legal_captures(pos, &mut noisy);
+            generate_legal_quiets(pos, &mut quiet);
+            let mut both: Vec<u32> = noisy.as_slice().iter().chain(quiet.as_slice()).map(|m| m.0).collect();
+            let mut all: Vec<u32> = all.iter().map(|m| m.0).collect();
+            both.sort();
+            all.sort();
+            assert_eq!(both, all);
+        });
+    }
+
+    #[test]
+    fn hash_moves_are_checked_like_generated_ones() {
+        let mut earlier: Vec<u16> = Vec::new();
+        wander(|pos, all| {
+            for &m in all {
+                assert_eq!(legal_move(pos, m.0 as u16), Some(m), "{}", m.to_uci());
+            }
+            for &code in &earlier {
+                let expected = all.iter().copied().find(|m| m.0 as u16 == code);
+                assert_eq!(legal_move(pos, code), expected, "{code:#x} {}", pos.book_key());
+            }
+            earlier.extend(all.iter().map(|m| m.0 as u16));
+            if earlier.len() > 600 {
+                earlier.drain(..200);
+            }
+        });
+    }
+
+    /// The exchange played out move by move, both sides always taking with the
+    /// cheapest piece that may.
+    fn exchange(pos: &mut Position, to: u8) -> i32 {
+        let mut list = MoveList::new();
+        generate_legal_moves(pos, &mut list);
+        let cheapest = list.as_slice().iter().filter(|m| m.to_sq() == to && m.flag() == MoveFlag::Capture).min_by_key(|m| [1, 2, 3, 4, 5, 9][m.piece() as usize]);
+        let Some(&m) = cheapest else { return 0 };
+        let won = piece_value(m.captured());
+        pos.make_move(m);
+        let answer = exchange(pos, to);
+        pos.unmake_move(m);
+        (won - answer).max(0)
+    }
+
+    #[test]
+    fn exchanges_come_out_as_when_played() {
+        let (mut same, mut total) = (0, 0);
+        wander(|pos, all| {
+            for &m in all.iter().filter(|m| matches!(m.flag(), MoveFlag::Capture | MoveFlag::Quiet)) {
+                let mut p = pos.clone();
+                p.make_move(m);
+                if is_in_check(&p, p.side_to_move) {
+                    continue;
+                }
+                let value = piece_value(m.captured()) - exchange(&mut p, m.to_sq());
+                total += 1;
+                same += (see_ge(pos, m, value) && !see_ge(pos, m, value + 1)) as u32;
+            }
+        });
+        // discovered pins and promotions on the way make rare differences
+        assert!(same * 1000 >= total * 990, "{same} of {total}");
+    }
+
     #[test]
     fn see_simple_undefended_capture() {
         // White queen d1, black rook d7, nothing else on the d-file / no
@@ -806,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn gives_check_sees_discovered_checks() {
+    fn gives_check_discovered_check_matches_handoff_position() {
         // The confirmed ply-158 outlier position: Nd5-f6+ is a discovered
         // check (knight vacates d5, unmasking the rook on d4's attack down
         // the d-file onto the black king... actually onto black's own
@@ -823,9 +847,9 @@ mod tests {
             .copied()
             .find(|m| m.from_sq() == sq(4, 3) && m.to_sq() == sq(5, 5))
             .expect("Nd5-f6 should be a legal move");
-        let ctx = compute_checking_squares(&pos, pos.side_to_move);
+        let checks = CheckSquares::new(&pos);
         assert!(
-            gives_check(&pos, nf6, &ctx),
+            checks.is_check(&pos, nf6),
             "Nf6 unmasks Rd4's attack on the d-file and should be flagged as check"
         );
         // Sanity check against the ground truth: making the move and
@@ -859,8 +883,8 @@ mod tests {
             .copied()
             .find(|m| m.from_sq() == sq(4, 4) && m.to_sq() == sq(2, 3))
             .expect("Ne5-d3 should be a legal move");
-        let ctx = compute_checking_squares(&pos, pos.side_to_move);
-        assert!(gives_check(&pos, nd3, &ctx), "Nd3 directly checks the king on e1");
+        let checks = CheckSquares::new(&pos);
+        assert!(checks.is_check(&pos, nd3), "Nd3 directly checks the king on e1");
         // Sanity check against the ground truth, same pattern as the
         // discovered-check test above.
         let mut pos2 = pos;
@@ -874,8 +898,8 @@ mod tests {
         let mut list = MoveList::new();
         generate_legal_moves(&pos, &mut list);
         let quiet = list.as_slice().iter().copied().find(|m| !m.flag().is_capture()).unwrap();
-        let ctx = compute_checking_squares(&pos, pos.side_to_move);
-        assert!(!gives_check(&pos, quiet, &ctx));
+        let checks = CheckSquares::new(&pos);
+        assert!(!checks.is_check(&pos, quiet));
     }
 
     #[test]
@@ -946,116 +970,6 @@ mod tests {
             assert_eq!(pos.zobrist_key, recomputed, "mismatch after {:?}", m.to_uci());
             pos.unmake_move(m);
             assert_eq!(pos.zobrist_key, before);
-        }
-    }
-}
-
-
-
-/// Qsearch-specific pseudo-legal capture generator (no full compute_context).
-pub fn generate_qsearch_captures(pos: &mut Position, list: &mut MoveList) {
-    let us = pos.side_to_move;
-    let them = us.opponent();
-    let ksq = pos.king_square[us.idx()];
-    let enemy_occ = pos.occ[them.idx()];
-    if enemy_occ == 0 { return; }
-
-    // Fast per-piece loop: king, knights, bishops, rooks, queens, pawns
-    // For non-king, non-pinned movers, pseudo-legal captures are legal.
-    // We apply cheap make/unmake filter only for king moves and when 
-    // piece square lies on a king ray to a potential slider.
-    for pt in [PieceType::King, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::Pawn] {
-        let mut sq_bb = pos.pieces[us.idx()][pt as usize];
-        while sq_bb != 0 {
-            let from = sq_bb.trailing_zeros() as u8;
-            sq_bb &= sq_bb - 1;
-
-            // Quick: if king, always filter
-            let is_king = pt == PieceType::King;
-            // Cheap pin-heuristic: same file/col/diag as king to enemy slider
-            let mut must_filter = is_king;
-            if !is_king && pt != PieceType::Pawn {
-                let f = (from % 8) as i32; let r = (from / 8) as i32;
-                let kf = (ksq % 8) as i32; let kr = (ksq / 8) as i32;
-                if f == kf || r == kr || (f - kf).abs() == (r - kr).abs() {
-                    // Possible pin; apply cheap filter
-                    must_filter = true;
-                }
-            }
-
-            if pt == PieceType::Pawn {
-                let dirs: &[(i32, i32)] = if us == Color::White { &[(1,1), (-1,1)] } else { &[(1,-1), (-1,-1)] };
-                let f = (from % 8) as i32; let r = (from / 8) as i32;
-                for &(df, dr) in dirs {
-                    let to_f = f + df; let to_r = r + dr;
-                    if to_f < 0 || to_f > 7 || to_r < 0 || to_r > 7 { continue; }
-                    let to = (to_r * 8 + to_f) as u8;
-                    if enemy_occ & bit(to) != 0 {
-                        // enemy_occ is a snapshot taken once at the top of
-                        // this function; if any must_filter legality check
-                        // earlier in this same call (see below) left the
-                        // board state out of sync with that snapshot, don't
-                        // crash on a stale square -- just skip this
-                        // direction defensively.
-                        let captured = match pos.piece_at(to) {
-                            Some((_, p)) => p,
-                            None => continue,
-                        };
-                        let promo = if (us == Color::White && to_r == 7) || (us == Color::Black && to_r == 0) { true } else { false };
-                        if promo {
-                            push_pawn_move(list, from, to, if us == Color::White { 7 } else { 0 }, true, captured);
-                        } else {
-                            list.push(Move::new(from, to, MoveFlag::Capture, PieceType::Pawn, captured));
-                        }
-                    } else if Some(to) == pos.ep_square && pos.ep_square.is_some() {
-                        let ep_vic = if us == Color::White { to - 8 } else { to + 8 };
-                        if pos.piece_at(ep_vic) == Some((them, PieceType::Pawn)) {
-                            list.push(Move::new(from, to, MoveFlag::EpCapture, PieceType::Pawn, PieceType::Pawn));
-                        }
-                    }
-                }
-            } else {
-                let attack_mask = match pt {
-                    PieceType::Knight => knight_attacks(from),
-                    PieceType::King => king_attacks(from),
-                    PieceType::Bishop => bishop_attacks(from, pos.occ_all),
-                    PieceType::Rook => rook_attacks(from, pos.occ_all),
-                    PieceType::Queen => bishop_attacks(from, pos.occ_all) | rook_attacks(from, pos.occ_all),
-                    _ => 0,
-                };
-                let targets = attack_mask & enemy_occ;
-                let mut t = targets;
-                while t != 0 {
-                    let to = t.trailing_zeros() as u8;
-                    t &= t - 1;
-
-                    // Query the captured piece ONCE, before any temporary
-                    // make_move/unmake_move below. enemy_occ is a snapshot
-                    // taken once at the top of this function; re-querying
-                    // pos.piece_at(to) *after* mutating the position (as
-                    // the old code did at what's now the push() below) is
-                    // fragile -- it silently assumes unmake_move perfectly
-                    // round-trips board state for every move type. Getting
-                    // it once up front and reusing that value removes the
-                    // dependency on that assumption entirely, and we
-                    // gracefully skip rather than panic if this square
-                    // somehow doesn't have a piece despite being in
-                    // enemy_occ.
-                    let cap_piece = match pos.piece_at(to) {
-                        Some((_, p)) => p,
-                        None => continue,
-                    };
-
-                    if must_filter {
-                        let mv = Move::new(from, to, MoveFlag::Capture, pt, cap_piece);
-                        pos.make_move(mv);
-                        let bad = is_in_check(pos, us);
-                        pos.unmake_move(mv);
-                        if bad { continue; }
-                    }
-                    list.push(Move::new(from, to, MoveFlag::Capture, pt, cap_piece));
-                }
-            }
         }
     }
 }

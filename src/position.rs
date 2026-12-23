@@ -1,7 +1,8 @@
 use crate::bitboard::*;
 use crate::zobrist;
 use std::mem::MaybeUninit;
-use crate::nnue::stack::NnueStack;
+use crate::nnue::{Attacks, Evaluation, Evaluator, Network};
+use std::sync::Arc;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -201,7 +202,7 @@ impl MoveList {
     #[inline(always)]
     pub fn new() -> Self {
         MoveList {
-            moves: [MaybeUninit::uninit(); MAX_MOVES],
+            moves: crate::memory::uninit_array(),
             count: 0,
         }
     }
@@ -230,7 +231,14 @@ pub struct Undo {
     pub prev_castling: u8,
     pub prev_ep: Option<u8>,
     pub prev_halfmove: u16,
+    pub prev_reversible: u16,
     pub prev_zobrist: u64,
+}
+
+/// White pawn to king are 1..=6, the black ones 9..=14, and 0 is empty.
+#[inline(always)]
+pub const fn piece_code(color: Color, pt: PieceType) -> u8 {
+    (color as u8) << 3 | (pt as u8 + 1)
 }
 
 #[derive(Clone)]
@@ -239,17 +247,21 @@ pub struct Position {
     pub pieces: [[Bitboard; 6]; 2],
     pub occ: [Bitboard; 2],
     pub occ_all: Bitboard,
-    pub mailbox: [Option<(Color, PieceType)>; 64],
+    /// What stands where, as [`piece_code`].
+    pub(crate) codes: [u8; 64],
     pub side_to_move: Color,
     pub castling_rights: u8,
     pub ep_square: Option<u8>,
     pub halfmove_clock: u16,
+    /// Plies since the last capture, pawn move or null move: no position
+    /// before that can come up again.
+    reversible: u16,
     pub fullmove_number: u16,
     pub king_square: [u8; 2],
     pub zobrist_key: u64,
     pub undo_stack: Vec<Undo>,
-    /// NNUE accumulators, computed on demand by `update_nnue`.
-    pub nnue: NnueStack,
+    /// The network and its sums, made when they are first needed.
+    evaluator: Option<Box<Evaluator>>,
 }
 
 impl Position {
@@ -270,7 +282,7 @@ impl Position {
         let fullmove = parts.get(5).and_then(|s| s.parse::<u16>().ok()).unwrap_or(1);
 
         let mut pieces = [[0u64; 6]; 2];
-        let mut mailbox: [Option<(Color, PieceType)>; 64] = [None; 64];
+        let mut codes = [0; 64];
 
         let ranks: Vec<&str> = board_str.split('/').collect();
         if ranks.len() != 8 {
@@ -296,7 +308,7 @@ impl Position {
                     };
                     let s = sq(rank, file);
                     pieces[color.idx()][pt as usize] |= bit(s);
-                    mailbox[s as usize] = Some((color, pt));
+                    codes[s as usize] = piece_code(color, pt);
                     file += 1;
                 }
             }
@@ -338,6 +350,9 @@ impl Position {
             }
         }
         let occ_all = occ[0] | occ[1];
+        // as after a move: only if a pawn stands ready to take
+        let ready = pieces[side_to_move.idx()][PieceType::Pawn as usize];
+        let ep_square = ep_square.filter(|&s| pawn_attacks(side_to_move == Color::Black, s) & ready != 0);
 
         let king_square = [
             (pieces[0][PieceType::King as usize]).trailing_zeros() as u8,
@@ -348,16 +363,17 @@ impl Position {
             pieces,
             occ,
             occ_all,
-            mailbox,
+            codes,
             side_to_move,
             castling_rights,
             ep_square,
             halfmove_clock: halfmove,
+            reversible: 0,
             fullmove_number: fullmove,
             king_square,
             zobrist_key: 0,
             undo_stack: Vec::with_capacity(256),
-            nnue: NnueStack::new(),
+            evaluator: None,
         };
         pos.zobrist_key = zobrist::compute_full(&pos);
         Ok(pos)
@@ -370,7 +386,7 @@ impl Position {
             let mut empty_run = 0;
             for file in 0..8 {
                 let sqi = sq(rank, file);
-                match self.mailbox[sqi as usize] {
+                match self.piece_at(sqi) {
                     None => empty_run += 1,
                     Some((color, pt)) => {
                         if empty_run > 0 {
@@ -446,7 +462,7 @@ impl Position {
         self.pieces[color.idx()][pt as usize] |= bit(square);
         self.occ[color.idx()] |= bit(square);
         self.occ_all |= bit(square);
-        self.mailbox[square as usize] = Some((color, pt));
+        self.codes[square as usize] = piece_code(color, pt);
     }
 
     #[inline(always)]
@@ -455,7 +471,7 @@ impl Position {
         self.pieces[color.idx()][pt as usize] &= !bit(square);
         self.occ[color.idx()] &= !bit(square);
         self.occ_all &= !bit(square);
-        self.mailbox[square as usize] = None;
+        self.codes[square as usize] = 0;
     }
 
     #[inline(always)]
@@ -465,15 +481,27 @@ impl Position {
         self.pieces[color.idx()][pt as usize] ^= mask;
         self.occ[color.idx()] ^= mask;
         self.occ_all ^= mask;
-        self.mailbox[from as usize] = None;
-        self.mailbox[to as usize] = Some((color, pt));
+        self.codes[from as usize] = 0;
+        self.codes[to as usize] = piece_code(color, pt);
     }
 
-    /// Brings the NNUE accumulators up to date with the board.
-    pub fn update_nnue(&mut self) {
-        if let Some(evaluator) = crate::eval::nnue() {
-            self.nnue.update(&evaluator.feature_transformer, &self.pieces, self.king_square);
-        }
+    /// Evaluates with `net` from now on, or with the built-in network.
+    pub fn use_net(&mut self, net: Option<Arc<Network>>) {
+        self.evaluator = net.map(|net| Box::new(Evaluator::new(net)));
+    }
+
+    /// What the network says.
+    #[inline]
+    pub fn evaluation(&mut self) -> Evaluation {
+        let mut evaluator = self.evaluator.take().unwrap_or_else(|| Box::new(Evaluator::new(Network::built_in())));
+        let evaluation = evaluator.evaluate(self);
+        self.evaluator = Some(evaluator);
+        evaluation
+    }
+
+    #[inline]
+    pub fn attacks(&self) -> Attacks {
+        Attacks::new(&self.pieces, self.occ_all, self.king_square)
     }
 
     pub fn make_move(&mut self, m: Move) {
@@ -490,13 +518,9 @@ impl Position {
             prev_castling: self.castling_rights,
             prev_ep: self.ep_square,
             prev_halfmove: self.halfmove_clock,
+            prev_reversible: self.reversible,
             prev_zobrist: self.zobrist_key,
         };
-
-        self.nnue.push();
-        if piece == PieceType::King {
-            self.nnue.king_moved(us.idx());
-        }
 
         // clear old ep file hash
         if let Some(epsq) = self.ep_square {
@@ -505,15 +529,16 @@ impl Position {
         self.ep_square = None;
 
         self.halfmove_clock += 1;
+        self.reversible += 1;
         if piece == PieceType::Pawn || flag.is_capture() {
             self.halfmove_clock = 0;
+            self.reversible = 0;
         }
 
         // Remove captured piece (handle en passant specially: captured pawn
         // is not on `to`)
         if flag == MoveFlag::EpCapture {
             let cap_sq = sq(rank_of(from), file_of(to));
-            self.nnue.sub(them.idx(), PieceType::Pawn as usize, cap_sq);
             self.remove_piece(them, PieceType::Pawn, cap_sq);
             self.zobrist_key ^= zobrist::piece_key(them, PieceType::Pawn, cap_sq);
         } else if flag.is_capture() {
@@ -522,19 +547,16 @@ impl Position {
                 cap_pt != PieceType::None,
                 "make_move: capture-flagged move with no captured piece: {m:?}"
             );
-            self.nnue.sub(them.idx(), cap_pt as usize, to);
             self.remove_piece(them, cap_pt, to);
             self.zobrist_key ^= zobrist::piece_key(them, cap_pt, to);
         }
 
         // Move the piece itself (remove from `from`, then place - possibly
         // promoted - piece on `to`)
-        self.nnue.sub(us.idx(), piece as usize, from);
         self.remove_piece(us, piece, from);
         self.zobrist_key ^= zobrist::piece_key(us, piece, from);
 
         let final_piece = if flag.is_promotion() { flag.promo_piece() } else { piece };
-        self.nnue.add(us.idx(), final_piece as usize, to);
         self.put_piece(us, final_piece, to);
         self.zobrist_key ^= zobrist::piece_key(us, final_piece, to);
 
@@ -550,8 +572,6 @@ impl Position {
                     Color::Black => (sq(7, 7), sq(7, 5)),
                 };
                 self.zobrist_key ^= zobrist::piece_key(us, PieceType::Rook, rook_from);
-                self.nnue.sub(us.idx(), PieceType::Rook as usize, rook_from);
-                self.nnue.add(us.idx(), PieceType::Rook as usize, rook_to);
                 self.move_piece(us, PieceType::Rook, rook_from, rook_to);
                 self.zobrist_key ^= zobrist::piece_key(us, PieceType::Rook, rook_to);
             }
@@ -561,8 +581,6 @@ impl Position {
                     Color::Black => (sq(7, 0), sq(7, 3)),
                 };
                 self.zobrist_key ^= zobrist::piece_key(us, PieceType::Rook, rook_from);
-                self.nnue.sub(us.idx(), PieceType::Rook as usize, rook_from);
-                self.nnue.add(us.idx(), PieceType::Rook as usize, rook_to);
                 self.move_piece(us, PieceType::Rook, rook_from, rook_to);
                 self.zobrist_key ^= zobrist::piece_key(us, PieceType::Rook, rook_to);
             }
@@ -598,6 +616,9 @@ impl Position {
 
 
         self.undo_stack.push(undo);
+        if let Some(evaluator) = &mut self.evaluator {
+            evaluator.push();
+        }
     }
 
     /// Hash key after `m`, apart from castling and en passant changes. Good
@@ -693,38 +714,84 @@ impl Position {
         self.castling_rights = undo.prev_castling;
         self.ep_square = undo.prev_ep;
         self.halfmove_clock = undo.prev_halfmove;
+        self.reversible = undo.prev_reversible;
         self.zobrist_key = undo.prev_zobrist;
 
-        self.nnue.pop();
+        if let Some(evaluator) = &mut self.evaluator {
+            evaluator.pop();
+        }
     }
 
-    pub fn make_null_move(&mut self) -> Option<u8> {
-        let prev_ep = self.ep_square;
-        if let Some(epsq) = prev_ep {
+    /// Passes. The board stays as it is, and with it the sums of the network.
+    pub fn make_null_move(&mut self) {
+        self.undo_stack.push(Undo {
+            captured: PieceType::None,
+            captured_color: self.side_to_move,
+            prev_castling: self.castling_rights,
+            prev_ep: self.ep_square,
+            prev_halfmove: self.halfmove_clock,
+            prev_reversible: self.reversible,
+            prev_zobrist: self.zobrist_key,
+        });
+        if let Some(epsq) = self.ep_square.take() {
             self.zobrist_key ^= zobrist::ep_file_key(file_of(epsq));
         }
-        self.ep_square = None;
+        self.reversible = 0;
         self.zobrist_key ^= zobrist::side_key();
         self.side_to_move = self.side_to_move.opponent();
-        // No piece moves on a null move, so the board -- and therefore
-        // both NNUE accumulators -- are untouched. Only side_to_move
-        // flips, which evaluate() already accounts for when picking
-        // perspective ordering.
-        prev_ep
     }
 
-    pub fn unmake_null_move(&mut self, prev_ep: Option<u8>) {
+    pub fn unmake_null_move(&mut self) {
+        let undo = self.undo_stack.pop().expect("unmake_null_move: empty undo stack");
         self.side_to_move = self.side_to_move.opponent();
-        self.zobrist_key ^= zobrist::side_key();
-        if let Some(epsq) = prev_ep {
-            self.zobrist_key ^= zobrist::ep_file_key(file_of(epsq));
+        self.ep_square = undo.prev_ep;
+        self.reversible = undo.prev_reversible;
+        self.zobrist_key = undo.prev_zobrist;
+    }
+
+    /// The key of the position some plies ago.
+    #[inline(always)]
+    fn earlier_key(&self, plies: usize) -> u64 {
+        self.undo_stack[self.undo_stack.len() - plies].prev_zobrist
+    }
+
+    /// Whether the position counts as a draw by repetition `ply` plies into a
+    /// search: it came up there before, or twice in the game.
+    pub fn repeats(&self, ply: usize) -> bool {
+        let mut in_game = false;
+        for plies in (4..=self.reversible as usize).step_by(2) {
+            if self.earlier_key(plies) == self.zobrist_key {
+                if plies < ply || in_game {
+                    return true;
+                }
+                in_game = true;
+            }
         }
-        self.ep_square = prev_ep;
+        false
+    }
+
+    /// Whether the side to move can go back to a position that already came up
+    /// in the search.
+    pub fn can_repeat(&self, ply: usize) -> bool {
+        (3..=self.reversible as usize).step_by(2).take_while(|&plies| plies < ply).any(|plies| {
+            match zobrist::single_move(self.zobrist_key ^ self.earlier_key(plies)) {
+                Some((color, a, b)) => color == self.side_to_move && ray_between(a, b) & self.occ_all == 0,
+                None => false,
+            }
+        })
     }
 
     #[inline]
     pub fn piece_at(&self, square: u8) -> Option<(Color, PieceType)> {
-        self.mailbox[square as usize]
+        const PIECES: [Option<(Color, PieceType)>; 16] = {
+            use PieceType::*;
+            let (w, b) = (Color::White, Color::Black);
+            [
+                Option::None, Some((w, Pawn)), Some((w, Knight)), Some((w, Bishop)), Some((w, Rook)), Some((w, Queen)), Some((w, King)), Option::None,
+                Option::None, Some((b, Pawn)), Some((b, Knight)), Some((b, Bishop)), Some((b, Rook)), Some((b, Queen)), Some((b, King)), Option::None,
+            ]
+        };
+        PIECES[self.codes[square as usize] as usize & 15]
     }
 
     pub fn non_pawn_king_material(&self, color: Color) -> bool {
@@ -734,77 +801,5 @@ impl Position {
             | self.pieces[c][PieceType::Rook as usize]
             | self.pieces[c][PieceType::Queen as usize])
             != 0
-    }
-}
-
-#[cfg(test)]
-mod nnue_accum_tests {
-    use super::*;
-    use crate::movegen;
-
-    fn assert_matches_refresh(pos: &mut Position, context: &str) {
-        pos.update_nnue();
-        let ft = &crate::eval::nnue().unwrap().feature_transformer;
-        let nnue_pos = crate::eval::to_nnue(pos);
-        for p in 0..2 {
-            let fresh = crate::nnue::accum::compute_accumulator(ft, &nnue_pos, p as u32 as _);
-            assert_eq!(pos.nnue.current()[p].accumulation, fresh.accumulation, "accumulation {p} after {context}");
-            assert_eq!(pos.nnue.current()[p].psqt_accumulation, fresh.psqt_accumulation, "psqt {p} after {context}");
-        }
-    }
-
-    /// The incrementally maintained accumulators must match a from-scratch
-    /// refresh, both when every ply is evaluated and when updates are
-    /// deferred across two plies.
-    fn assert_round_trip(fen: &str) {
-        let mut pos = Position::from_fen(fen).expect("valid FEN");
-        assert_matches_refresh(&mut pos, fen);
-        let mut list = MoveList::new();
-        movegen::generate_legal_moves(&pos, &mut list);
-
-        for &m in list.as_slice() {
-            pos.make_move(m);
-            let mut replies = MoveList::new();
-            movegen::generate_legal_moves(&pos, &mut replies);
-            for (i, &r) in replies.as_slice().iter().enumerate() {
-                pos.make_move(r);
-                assert_matches_refresh(&mut pos, &format!("{} {} on {fen}", m.to_uci(), r.to_uci()));
-                pos.unmake_move(r);
-                if i % 5 == 0 {
-                    assert_matches_refresh(&mut pos, &format!("{} on {fen}", m.to_uci()));
-                }
-            }
-            pos.unmake_move(m);
-            assert_matches_refresh(&mut pos, &format!("unmake {} on {fen}", m.to_uci()));
-        }
-    }
-
-    #[test]
-    fn round_trip_startpos() {
-        assert_round_trip("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-    }
-
-    #[test]
-    fn round_trip_castling_rights_available() {
-        // Both sides can castle either way; also covers ordinary captures
-        // and quiet moves among developed pieces.
-        assert_round_trip("r3k2r/pppq1ppp/2n1bn2/2bpp3/2BPP3/2N1BN2/PPPQ1PPP/R3K2R w KQkq - 4 8");
-    }
-
-    #[test]
-    fn round_trip_en_passant_available() {
-        assert_round_trip("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 4");
-    }
-
-    #[test]
-    fn round_trip_promotion_available() {
-        assert_round_trip("8/1P6/2k5/8/8/2K5/6p1/8 w - - 0 1");
-    }
-
-    #[test]
-    fn round_trip_king_in_center() {
-        // King moves (the full-refresh path) dominate the legal move list
-        // here, for both perspectives across successive plies.
-        assert_round_trip("8/8/4k3/8/4K3/8/8/8 w - - 0 1");
     }
 }

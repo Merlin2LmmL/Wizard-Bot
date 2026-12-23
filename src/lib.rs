@@ -5,6 +5,7 @@ pub mod datagen;
 pub mod eval;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod human;
+pub mod memory;
 pub mod movegen;
 pub mod position;
 pub mod search;
@@ -47,41 +48,33 @@ pub fn run_perft_suite() {
 
 pub fn run_search_smoke() {
     use position::Position;
-    use search::{iterative_deepening, SearchLimits, SearchState};
+    use search::{Limits, Search, Signals};
 
-    let fens = [
-        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-        "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", // simple rook endgame
-        "6k1/8/6K1/8/8/8/8/R7 w - - 0 1", // mate in a few
-        "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3", // fool's mate threat
+    // positions, and the best move where there is only one
+    let cases = [
+        ("6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1", Some("e1e8")), // mate in 1
+        ("1k6/1p6/8/8/8/8/6R1/2R3K1 w - - 0 1", None),
+        ("r1b1kb1r/pppp1ppp/2n2n2/1B2p2q/4P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 4 5", None),
+        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", None),
+        ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", None),
+        ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", None),
+        ("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", Some("a1a8")), // back rank again
+        ("6k1/8/6K1/8/8/8/8/R7 w - - 0 1", Some("a1a8")),
     ];
-
-    // Known mate puzzles: (fen, expected best move in UCI, mate distance hint)
-    let mates = [
-        ("6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1", "e1e8"), // mate in 1
-        ("1k6/1p6/8/8/8/8/6R1/2R3K1 w - - 0 1", "g2g8"), // mate in 1 (back rank)
-        ("r1b1kb1r/pppp1ppp/2n2n2/1B2p2q/4P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 4 5", "f3g5"), // legal-ish tactical (not forced mate, just sanity it doesn't crash)
-    ];
-    for (fen, expect) in mates {
-        let mut pos = Position::from_fen(fen).unwrap();
-        let mut state = SearchState::new();
-        let token = search::GO_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let limits = SearchLimits { max_depth: 8, deadline_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64 + 3000.0 };
-        let bm = iterative_deepening(&mut pos, &mut state, limits, token, |_line| {});
-        let uci = if bm.is_null() { "none".to_string() } else { bm.to_uci() };
-        println!("MATE-CHECK {} -> {} (expected {}) nodes={}", fen, uci, expect, state.nodes());
-    }
-
-    for fen in fens {
-        let mut pos = Position::from_fen(fen).unwrap();
-        let mut state = SearchState::new();
-        let token = search::GO_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let limits = SearchLimits { max_depth: 6, deadline_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64 + 3000.0 };
+    let mut search = Search::new(16, 1);
+    let mut all_ok = true;
+    for (fen, expected) in cases {
+        let pos = Position::from_fen(fen).unwrap();
+        search.new_game();
         let t0 = std::time::Instant::now();
-        let bm = iterative_deepening(&mut pos, &mut state, limits, token, |_line| {});
-        println!("{} -> best={} nodes={} time={:?}", fen, if bm.is_null() { "none".to_string() } else { bm.to_uci() }, state.nodes(), t0.elapsed());
+        let outcome = search.run(&pos, &Limits::depth(10), &Signals::default(), |_| {});
+        let best = outcome.best.to_uci();
+        let ok = expected.map_or(true, |m| m == best);
+        all_ok &= ok;
+        println!("{fen} -> {best} {} {} nodes in {:?} {}", search::score_text(outcome.score), outcome.nodes, t0.elapsed(), if ok { "OK" } else { "WRONG" });
+    }
+    if !all_ok {
+        std::process::exit(1);
     }
 }
 
@@ -116,17 +109,8 @@ pub fn init(send_cb: js_sys::Function) {
     SEND_CB.with(|cb| { *cb.borrow_mut() = Some(send_cb); });
     ENGINE.with(|e| { *e.borrow_mut() = Some(EngineState::new()); });
 
-    // eval.rs owns NNUE loading (it's the only real consumer), and embeds
-    // the .nnue bytes at compile time via include_bytes! since wasm32 has
-    // no filesystem. We just trigger the load here so any failure is
-    // reported immediately over UCI instead of surfacing silently on the
-    // first `go` command -- and instead of the old behavior of an
-    // unhandled panic (which compiles to an `unreachable` trap and kills
-    // the whole wasm instance before it can answer any UCI command at all).
-    match crate::eval::warm_up_nnue() {
-        Ok(()) => send_line("info string nnue=loaded"),
-        Err(e) => send_line(&format!("info string nnue=failed error={e}")),
-    }
+    // loads the network now and not with the first move
+    crate::nnue::Network::built_in();
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]

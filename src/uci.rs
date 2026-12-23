@@ -1,33 +1,51 @@
-use crate::position::*;
-use crate::search::{MAX_DEPTH, CLOCK_START_BITS, HARD_DEADLINE_BITS, PONDER_HARD_MS, PONDER_SOFT_MS, iterative_deepening, SearchLimits, SearchState, GO_TOKEN, HASH_MB, SOFT_DEADLINE_BITS, STOP_FLAG, THREADS};
 use crate::book;
-use std::sync::atomic::Ordering;
+use crate::nnue::Network;
+use crate::position::*;
+use crate::search::{now_ms, params, Limits, Search, Signals, TimeControl, DEFAULT_OVERHEAD, MAX_DEPTH};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
 
-/// wasm32-unknown-unknown has no OS clock: std::time::SystemTime::now() and
-/// std::time::Instant::now() both panic outright there (not just return a
-/// wrong value) with "time not implemented on this platform". js_sys::Date
-/// is what actually reaches the browser clock via JS interop, so we route
-/// through that on wasm32 and keep the normal std path everywhere else.
-fn now_ms() -> f64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::now()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as f64
-    }
-}
+/// In megabytes.
+const DEFAULT_HASH: usize = 128;
+const MAX_HASH: i32 = 32768;
+const MAX_THREADS: i32 = 512;
+/// The page has no other book, and nobody there to turn it on.
+const DEFAULT_BOOK: bool = cfg!(target_arch = "wasm32");
+
+const BENCH_DEPTH: i32 = 12;
+const BENCH: [&str; 16] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+    "rnbq1rk1/ppp1ppbp/3p1np1/8/2PPP3/2N2N2/PP3PPP/R1BQKB1R w KQ - 2 6",
+    "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N2N2/PP2BPPP/R1BQ1RK1 w - - 4 9",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "2rq1rk1/pb1n1ppp/1p2pn2/2bp4/8/1PN1PN2/PB2BPPP/2RQ1RK1 b - - 4 13",
+    "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
+    "r3r1k1/pp3pbp/1qp3p1/2B5/2BP2b1/Q1n2N2/P4PPP/3R1K1R b - - 0 18",
+    "3r2k1/1p3ppp/p1n1b3/4p3/4P3/2P1B1P1/PP3P1P/3RN1K1 b - - 3 24",
+    "6k1/5pp1/1r5p/2p1p3/2P1P3/1P4P1/5PKP/3R4 b - - 0 31",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "8/5pk1/6p1/3bP2p/1p1B1P1P/1P4P1/6K1/8 w - - 0 45",
+    "8/8/1p1k4/p1p2p2/P1P2P2/1P1K4/8/8 w - - 0 50",
+    "6k1/5p2/6p1/8/3Q4/6PK/5q2/8 b - - 1 60",
+    "8/8/4k3/8/2R5/4K3/4P3/3r4 w - - 0 70",
+];
 
 pub struct EngineState {
     pub pos: Position,
-    pub search: SearchState,
+    pub search: Search,
+    /// For whoever reads the input while a search is running.
+    pub signals: Arc<Signals>,
+    /// Number of `go` commands so far.
+    searches: u64,
+    /// Whether to play from the built-in openings.
+    own_book: bool,
     pub book_rng: book::BookRng,
     /// Square of the last move if it captured, for the limited-strength player.
     last_capture: Option<u8>,
+    /// Evaluates in place of the built-in network if there is one.
+    net: Option<Arc<Network>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub human: crate::human::Human,
 }
@@ -36,12 +54,21 @@ impl EngineState {
     pub fn new() -> Self {
         EngineState {
             pos: Position::startpos(),
-            search: SearchState::new(),
+            search: Search::new(DEFAULT_HASH, 1),
+            signals: Arc::default(),
+            searches: 0,
+            own_book: DEFAULT_BOOK,
             book_rng: book::BookRng::new_seeded(&Position::startpos()),
             last_capture: None,
+            net: None,
             #[cfg(not(target_arch = "wasm32"))]
             human: crate::human::Human::new(),
         }
+    }
+
+    fn set_position(&mut self, pos: Position) {
+        self.pos = pos;
+        self.pos.use_net(self.net.clone());
     }
 }
 
@@ -58,10 +85,14 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
 
     match cmd {
         "uci" => {
-            send("id name WizardBot");
+            send("id name WizardBot 11");
             send("id author Merlin2LmmL");
-            send("option name Hash type spin default 256 min 1 max 32768");
-            send("option name Threads type spin default 0 min 0 max 512");
+            send(&format!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}"));
+            // 0 takes all cores
+            send(&format!("option name Threads type spin default 1 min 0 max {MAX_THREADS}"));
+            send(&format!("option name Move Overhead type spin default {DEFAULT_OVERHEAD} min 0 max 5000"));
+            send("option name Ponder type check default false");
+            send(&format!("option name OwnBook type check default {DEFAULT_BOOK}"));
             send("option name Contempt type spin default 0 min 0 max 200");
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -69,312 +100,202 @@ pub fn handle_uci_line<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut 
                 send("option name UCI_LimitStrength type check default false");
                 send(&format!("option name UCI_Elo type spin default 1500 min {MIN_ELO} max {MAX_ELO}"));
                 send("option name HumanTiming type check default true");
+                send("option name EvalFile type string default <empty>");
             }
-            for &(name, _, default, min, max) in crate::search::params::ALL {
-                send(&format!("option name {name} type spin default {default} min {min} max {max}"));
+            for p in params::ALL {
+                send(&format!("option name {} type spin default {} min {} max {}", p.name, p.default, p.min, p.max));
             }
             send("uciok");
-            #[cfg(target_arch = "wasm32")]
-            let threading_str = "false";
-            #[cfg(target_arch = "wasm32")]
-            let cores_str = "wasm (no OS threads)";
-            #[cfg(not(target_arch = "wasm32"))]
-            let threading_str = &format!("{:?}", cfg!(feature = "parallel-search"));
-            #[cfg(not(target_arch = "wasm32"))]
-            let cores_str = &format!("{:?}", std::thread::available_parallelism());
-            send(&format!("info string THREAD_DEBUG threading={} cores={:?}", threading_str, cores_str));
         }
         "evalfull" => {
-            let nnue_pos = crate::eval::to_nnue(&state.pos);
-            let v = crate::eval::nnue().map_or(0, |n| n.evaluate(&nnue_pos));
+            let v = crate::eval::evaluate_raw(&mut state.pos);
             send(&format!("evalfull {v}"));
         }
         "evalraw" => {
             send(&format!("evalraw {}", crate::eval::evaluate_raw(&mut state.pos)));
         }
+        "evalparts" => {
+            let own = state.pos.evaluation();
+            send(&format!("evalparts {} {} {}", own.value, own.draw, own.doubt));
+        }
         "isready" => {
+            // loading the network now saves the time on the first move
+            state.pos.evaluation();
+            state.search.warm_up();
             send("readyok");
         }
         "ucinewgame" => {
-            GO_TOKEN.fetch_add(1, Ordering::SeqCst);
-            state.pos = Position::startpos();
-            state.search = SearchState::new();
+            state.set_position(Position::startpos());
+            state.search.new_game();
             #[cfg(not(target_arch = "wasm32"))]
             state.human.new_game();
         }
         "position" => {
-            GO_TOKEN.fetch_add(1, Ordering::SeqCst);
             handle_position(state, &mut parts);
         }
         "go" => {
-            handle_go(state, &mut parts, send);
-        }
-        "stop" => {
-            STOP_FLAG.store(true, Ordering::SeqCst);
-            GO_TOKEN.fetch_add(1, Ordering::SeqCst);
-        }
-        "quit" => {
-            // no-op, matches original
-        }
-        _ if cmd.starts_with("setoption") || line.starts_with("setoption") => {
-            handle_setoption(state, line);
-        }
-        _ => {
-            // unknown line: ignore
-        }
-    }
-}
-
-/// `setoption name <Name> value <V>`; only Hash and Threads are used.
-fn handle_setoption(state: &mut EngineState, line: &str) {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let [_, "name", option, "value", v] = words.as_slice() {
-        let human = &mut state.human;
-        match option.to_ascii_lowercase().as_str() {
-            "uci_limitstrength" => return human.enabled = *v == "true",
-            "humantiming" => return human.timing = *v == "true",
-            "uci_elo" => {
-                if let Ok(elo) = v.parse::<i32>() {
-                    human.elo = elo.clamp(crate::human::MIN_ELO, crate::human::MAX_ELO);
+            state.searches += 1;
+            let (signals, number) = (state.signals.clone(), state.searches);
+            handle_go(state, &mut parts, |line| {
+                // before the GUI knows and sends more
+                if line.starts_with("bestmove") {
+                    signals.ended.store(number, SeqCst);
                 }
-                return;
-            }
-            _ => {}
+                send(line);
+            });
         }
-    }
-    let name = words.iter().position(|&w| w == "name").map(|i| words[i + 1..].iter().take_while(|&&w| w != "value").copied().collect::<Vec<_>>().join(" "));
-    let value = words.iter().position(|&w| w == "value").and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<i32>().ok());
-    match (name.as_deref().map(str::to_ascii_lowercase).as_deref(), value) {
-        (Some("hash"), Some(mb)) => {
-            HASH_MB.store(mb.max(1) as usize, Ordering::Relaxed);
-            state.search = SearchState::new();
+        "bench" => {
+            state.searches += 1;
+            bench(state, parts.next().and_then(|d| d.parse().ok()).unwrap_or(BENCH_DEPTH), send);
+            state.signals.ended.store(state.searches, SeqCst);
         }
-        (Some("threads"), Some(n)) => THREADS.store(n.max(0) as usize, Ordering::Relaxed),
-        (Some("contempt"), Some(c)) => crate::search::CONTEMPT.store(c, Ordering::Relaxed),
-        (Some(name), Some(v)) => {
-            crate::search::params::set(name, v);
+        "setoption" => {
+            handle_setoption(state, line, send);
         }
+        // `stop`, `ponderhit` and `quit` mean something to a running search
+        // only, see `Signals`
         _ => {}
     }
 }
 
-fn handle_position<'a, I: Iterator<Item = &'a str>>(state: &mut EngineState, parts: &mut I) {
-    let mut tokens: Vec<&str> = parts.collect();
-    if tokens.is_empty() {
-        return;
+/// Always the same nodes, unless something about the search has changed.
+fn bench<F: FnMut(&str)>(state: &EngineState, depth: i32, mut send: F) {
+    // not to count the time it takes to load
+    Network::built_in();
+    let mut search = Search::new(16, 1);
+    let start = now_ms();
+    let mut nodes = 0;
+    for fen in BENCH {
+        let limits = Limits { number: state.searches, ..Limits::depth(depth) };
+        nodes += search.run(&Position::from_fen(fen).unwrap(), &limits, &state.signals, |_| {}).nodes;
     }
-    let mut idx = 0;
-    let new_pos = if tokens[idx] == "startpos" {
-        idx += 1;
-        Position::startpos()
-    } else if tokens[idx] == "fen" {
-        idx += 1;
-        let mut fen_parts = Vec::new();
-        while idx < tokens.len() && tokens[idx] != "moves" {
-            fen_parts.push(tokens[idx]);
-            idx += 1;
-        }
-        let fen = fen_parts.join(" ");
-        match Position::from_fen(&fen) {
-            Ok(p) => p,
-            Err(_) => return,
-        }
-    } else {
-        return;
-    };
+    send(&format!("{nodes} nodes {} nps", (nodes as f64 * 1000.0 / (now_ms() - start)) as u64));
+}
 
-    state.pos = new_pos;
-    state.last_capture = None;
-
-    if idx < tokens.len() && tokens[idx] == "moves" {
-        idx += 1;
-        while idx < tokens.len() {
-            let uci = tokens[idx];
-            let mut list = MoveList::new();
-            crate::movegen::generate_legal_moves(&state.pos, &mut list);
-            let mut applied = false;
-            for &m in list.as_slice() {
-                if m.to_uci() == uci {
-                    state.pos.make_move(m);
-                    state.last_capture = m.flag().is_capture().then(|| m.to_sq());
-                    applied = true;
-                    break;
+/// `setoption name <Name> value <V>`
+fn handle_setoption<F: FnMut(&str)>(state: &mut EngineState, line: &str, mut send: F) {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (Some(start), Some(end)) = (words.iter().position(|&w| w == "name"), words.iter().position(|&w| w == "value")) else { return };
+    let (name, Some(&value)) = (words[start + 1..end.max(start + 1)].join(" ").to_ascii_lowercase(), words.get(end + 1)) else { return };
+    let on = value.eq_ignore_ascii_case("true");
+    match name.as_str() {
+        "ponder" => return state.search.ponder = on,
+        "ownbook" => return state.own_book = on,
+        #[cfg(not(target_arch = "wasm32"))]
+        "uci_limitstrength" => return state.human.enabled = on,
+        #[cfg(not(target_arch = "wasm32"))]
+        "humantiming" => return state.human.timing = on,
+        #[cfg(not(target_arch = "wasm32"))]
+        "evalfile" => {
+            // the path may have spaces
+            let path = words[end + 1..].join(" ");
+            state.net = None;
+            if path != "<empty>" {
+                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| Network::load(&bytes)) {
+                    Ok(net) => state.net = Some(Arc::new(net)),
+                    Err(e) => send(&format!("info string {path}: {e}, playing with the built-in network")),
                 }
             }
-            if !applied {
-                break;
-            }
-            idx += 1;
+            state.pos.use_net(state.net.clone());
+            return;
+        }
+        _ => {}
+    }
+    let Ok(number) = value.parse::<i32>() else { return };
+    match name.as_str() {
+        "hash" => state.search.set_hash(number.clamp(1, MAX_HASH) as usize),
+        "threads" => state.search.threads = number.clamp(0, MAX_THREADS) as usize,
+        "move overhead" => state.search.overhead = number.clamp(0, 5000) as f64,
+        "contempt" => state.search.contempt = number,
+        #[cfg(not(target_arch = "wasm32"))]
+        "uci_elo" => state.human.elo = number.clamp(crate::human::MIN_ELO, crate::human::MAX_ELO),
+        _ => {
+            params::set(&name, number);
         }
     }
-    let _ = tokens.drain(..0); // silence unused mut warning in some configs
+}
+
+/// `position startpos|fen <FEN> [moves <move>...]`. Moves count up to the first
+/// that is not legal.
+fn handle_position<'a, I: Iterator<Item = &'a str>>(state: &mut EngineState, parts: &mut I) {
+    let kind = parts.next();
+    let setup: Vec<&str> = parts.by_ref().take_while(|&word| word != "moves").collect();
+    let pos = match kind {
+        Some("startpos") => Position::startpos(),
+        Some("fen") => match Position::from_fen(&setup.join(" ")) {
+            Ok(pos) if is_playable(&pos) => pos,
+            _ => return,
+        },
+        _ => return,
+    };
+    state.set_position(pos);
+    state.last_capture = None;
+    for uci in parts {
+        let Some(m) = legal_move(&state.pos, uci) else { break };
+        state.pos.make_move(m);
+        state.last_capture = m.flag().is_capture().then(|| m.to_sq());
+    }
+}
+
+/// One king each, the opponent's not to be captured, and not more pieces than a
+/// game has: the search counts on that.
+fn is_playable(pos: &Position) -> bool {
+    let kings = pos.pieces.map(|p| p[PieceType::King as usize].count_ones());
+    kings == [1, 1] && pos.occ_all.count_ones() <= 32 && !crate::movegen::is_in_check(pos, pos.side_to_move.opponent())
+}
+
+fn legal_move(pos: &Position, uci: &str) -> Option<Move> {
+    let mut list = MoveList::new();
+    crate::movegen::generate_legal_moves(pos, &mut list);
+    list.as_slice().iter().copied().find(|m| m.to_uci() == uci)
 }
 
 fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut EngineState, parts: &mut I, mut send: F) {
-    STOP_FLAG.store(false, Ordering::SeqCst);
-    let token = GO_TOKEN.fetch_add(1, Ordering::SeqCst) + 1;
-    state.search.shared.new_generation();
-
-    let mut max_depth = MAX_DEPTH;
-    let mut node_limit = 0u64;
-    let mut movetime_ms: Option<f64> = None;
+    let start = now_ms();
+    let number = state.searches;
+    let mut parts = parts.peekable();
+    let mut moves = Vec::new();
+    let mut depth = None;
+    let mut nodes = None;
+    let mut movetime = None;
+    let mut time = [None; 2];
+    let mut increment = [0.0; 2];
+    let mut moves_to_go = None;
     let mut infinite = false;
     let mut ponder = false;
-    let mut wtime_ms: Option<f64> = None;
-    let mut btime_ms: Option<f64> = None;
-    let mut winc_ms: Option<f64> = None;
-    let mut binc_ms: Option<f64> = None;
-    let mut movestogo: Option<f64> = None;
-
-    let tokens: Vec<&str> = parts.collect();
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i] {
-            "depth" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<i32>().ok()) {
-                    max_depth = v;
+    while let Some(word) = parts.next() {
+        match word {
+            "infinite" => infinite = true,
+            "ponder" => ponder = true,
+            "depth" | "nodes" | "movetime" | "wtime" | "btime" | "winc" | "binc" | "movestogo" => {
+                let Some(value) = parts.peek().and_then(|v| v.parse::<f64>().ok()) else { continue };
+                match word {
+                    "depth" => depth = Some((value as i32).clamp(1, MAX_DEPTH)),
+                    "nodes" => nodes = Some((value as u64).max(1)),
+                    "movetime" => movetime = Some(value),
+                    "wtime" => time[0] = Some(value),
+                    "btime" => time[1] = Some(value),
+                    "winc" => increment[0] = value,
+                    "binc" => increment[1] = value,
+                    _ => moves_to_go = Some(value).filter(|&n| n > 0.0),
                 }
-                i += 2;
             }
-            "nodes" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
-                    node_limit = v;
-                }
-                i += 2;
-            }
-            "movetime" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    movetime_ms = Some(v);
-                }
-                i += 2;
-            }
-            "infinite" => {
-                infinite = true;
-                i += 1;
-            }
-            "ponder" => {
-                ponder = true;
-                i += 1;
-            }
-            "wtime" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    wtime_ms = Some(v);
-                }
-                i += 2;
-            }
-            "btime" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    btime_ms = Some(v);
-                }
-                i += 2;
-            }
-            "winc" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    winc_ms = Some(v);
-                }
-                i += 2;
-            }
-            "movestogo" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    movestogo = Some(v);
-                }
-                i += 2;
-            }
-            "binc" => {
-                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
-                    binc_ms = Some(v);
-                }
-                i += 2;
-            }
-            _ => {
-                i += 1;
-            }
+            // the moves after `searchmoves`
+            _ => moves.extend(legal_move(&state.pos, word)),
         }
     }
+    let us = state.pos.side_to_move.idx();
+    let (left, increment) = (time[us], increment[us]);
 
     #[cfg(not(target_arch = "wasm32"))]
     if state.human.enabled {
-        let white = state.pos.side_to_move == Color::White;
-        let clock = crate::human::Clock {
-            time_left: if white { wtime_ms } else { btime_ms },
-            inc: if white { winc_ms } else { binc_ms }.unwrap_or(0.0),
-            movetime: movetime_ms,
-        };
-        CLOCK_START_BITS.store(0, Ordering::SeqCst);
-        state.human.go(&state.pos, state.last_capture, &clock, ponder, &mut send);
+        let clock = crate::human::Clock { time_left: left, inc: increment, movetime };
+        state.human.go(&state.pos, state.last_capture, &clock, ponder, &state.signals, number, &mut send);
         return;
     }
 
-    const HARD_CAP_MS: f64 = 20.0 * 60.0 * 1000.0;
-    let now = now_ms();
-    let (time_left, inc) = if state.pos.side_to_move == Color::White {
-        (wtime_ms.unwrap_or(0.0), winc_ms.unwrap_or(0.0))
-    } else {
-        (btime_ms.unwrap_or(0.0), binc_ms.unwrap_or(0.0))
-    };
-    let mut soft_deadline_ms = 0.0;
-    let deadline_ms = if infinite {
-        now + HARD_CAP_MS
-    } else if let Some(mt) = movetime_ms {
-        now + mt.min(HARD_CAP_MS)
-    } else if time_left > 0.0 {
-        // Leave a safety margin for GUI/pipe latency and never plan to use
-        // more than a fraction of the clock, so low-time moves can't flag.
-        const OVERHEAD_MS: f64 = 30.0;
-        use crate::search::params::{TM_FIT, TM_HARD, TM_INC, TM_LAT, TM_MOVES, TM_MOVES0, TM_OPP, TM_RAMP, TM_SOFT};
-        // Without an increment the clock only shrinks, so plan for a longer
-        // game, and keep back what every move costs in transmission delay.
-        let planned = if inc > 0.0 { TM_MOVES.get() } else { TM_MOVES0.get() } as f64;
-        let moves_left = movestogo.unwrap_or(planned).clamp(1.0, 50.0);
-        let usable = (time_left - TM_LAT.get() as f64 * moves_left).max(time_left * 0.5);
-        let mut base = usable / moves_left;
-        if TM_OPP.get() != 0 {
-            // A clock lead can be turned into thinking time and a deficit
-            // asks for speed, within modest limits.
-            let their_time = if state.pos.side_to_move == Color::White { btime_ms } else { wtime_ms };
-            if let Some(theirs) = their_time.filter(|t| *t > 0.0) {
-                let lead = (time_left / theirs).ln().clamp(-1.0, 1.0);
-                base *= (1.0 + lead * TM_OPP.get() as f64 / 100.0).clamp(0.7, 1.5);
-            }
-        }
-        base += inc * TM_INC.get() as f64 / 100.0;
-        // the fitted rule stops well before its soft limit most of the time
-        let (soft_factor, hard_factor) = if TM_FIT.get() != 0 { (2.6, 1.3) } else { (1.0, 1.0) };
-        let hard = (base * TM_HARD.get() as f64 / 100.0 * hard_factor).min(time_left * 0.45) - OVERHEAD_MS;
-        let hard = hard.max(5.0).min(HARD_CAP_MS);
-        // Normally stop around here; the search stretches or shrinks this
-        // depending on how settled the best move is.
-        let mut soft = base * TM_SOFT.get() as f64 / 100.0 * soft_factor;
-        if TM_RAMP.get() != 0 {
-            // Save clock in the opening, where a deeper search changes the
-            // move less often; what is saved gets spent later through the
-            // larger time_left.
-            let moves_played = state.pos.fullmove_number.saturating_sub(1) as f64;
-            soft *= 1.0 - TM_RAMP.get() as f64 / 100.0 * (-moves_played / 25.0).exp();
-        }
-        soft_deadline_ms = now + soft.min(hard);
-        now + hard
-    } else if max_depth < MAX_DEPTH || node_limit > 0 {
-        // Pure fixed-depth or fixed-node search: no clock.
-        now + HARD_CAP_MS
-    } else {
-        now + 8000.0_f64.min(HARD_CAP_MS)
-    };
-    let mut deadline_ms = deadline_ms;
-    CLOCK_START_BITS.store(0, Ordering::SeqCst);
-    if ponder && time_left > 0.0 {
-        // Think without a clock until `ponderhit` says the guess was right.
-        PONDER_SOFT_MS.store((soft_deadline_ms - now).max(0.0).to_bits(), Ordering::SeqCst);
-        PONDER_HARD_MS.store((deadline_ms - now).to_bits(), Ordering::SeqCst);
-        soft_deadline_ms = 0.0;
-        deadline_ms = now + HARD_CAP_MS;
-    }
-    SOFT_DEADLINE_BITS.store(soft_deadline_ms.to_bits(), Ordering::SeqCst);
-    HARD_DEADLINE_BITS.store(deadline_ms.to_bits(), Ordering::SeqCst);
-
     // Opening book: bypass search entirely.
-    if !infinite && !ponder && book::should_probe_book(&state.pos) {
+    if state.own_book && !infinite && !ponder && moves.is_empty() && book::should_probe_book(&state.pos) {
         if let Some(uci) = book::probe_book(&state.pos, &mut state.book_rng) {
             send("info string book move");
             send(&format!("bestmove {}", uci));
@@ -382,38 +303,37 @@ fn handle_go<'a, I: Iterator<Item = &'a str>, F: FnMut(&str)>(state: &mut Engine
         }
     }
 
-    crate::search::NODE_LIMIT.store(node_limit, Ordering::Relaxed);
-    let limits = SearchLimits { max_depth, deadline_ms };
-    let best_move = iterative_deepening(&mut state.pos, &mut state.search, limits, token, |line| send(line));
+    const UNLIMITED_MS: f64 = 8000.0;
+    let time = match (movetime, left) {
+        _ if infinite => TimeControl::None,
+        (Some(time), _) => TimeControl::PerMove(time),
+        (_, Some(left)) => TimeControl::Clock { left, increment, moves_to_go },
+        _ if depth.is_some() || nodes.is_some() || ponder => TimeControl::None,
+        _ => TimeControl::PerMove(UNLIMITED_MS),
+    };
+    let limits = Limits { depth: depth.unwrap_or(MAX_DEPTH), nodes, time, moves, ponder, start, number };
+    let outcome = state.search.run(&state.pos, &limits, &state.signals, &mut send);
 
     // The move may only go out once the GUI ends the search or the opponent
     // has played, even if there was nothing left to search.
     #[cfg(not(target_arch = "wasm32"))]
-    while (infinite || ponder)
-        && !STOP_FLAG.load(Ordering::Relaxed)
-        && !crate::search::QUIT.load(Ordering::Relaxed)
-        && !(ponder && CLOCK_START_BITS.load(Ordering::Relaxed) != 0)
     {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let signals = &state.signals;
+        let told = || signals.stop.load(SeqCst) >= number || signals.quit.load(SeqCst) || ponder && signals.ponderhit.load(SeqCst) >= number;
+        while (infinite || ponder) && !told() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
-    if best_move.is_null() {
-        // Terminal: no legal moves. Determine checkmate vs stalemate.
-        let mut list = crate::position::MoveList::new();
-        crate::movegen::generate_legal_moves(&state.pos, &mut list);
-        let has_legal = list.count > 0;
-        if !has_legal {
-            let in_check = crate::movegen::is_in_check(&state.pos, state.pos.side_to_move);
-            if in_check {
-                // Checkmate: positive mate 0 per Stockfish convention
-                send("info depth 0 score mate 0 pv (none)");
-            } else {
-                // Stalemate
-                send("info depth 0 score cp 0 pv (none)");
-            }
-        }
+    if outcome.best.is_null() {
+        let mated = crate::movegen::is_in_check(&state.pos, state.pos.side_to_move);
+        send(if mated { "info depth 0 score mate 0 pv (none)" } else { "info depth 0 score cp 0 pv (none)" });
         send("bestmove (none)");
-    } else {
-        send(&format!("bestmove {}", best_move.to_uci()));
+        return;
     }
+    let mut answer = format!("bestmove {}", outcome.best.to_uci());
+    if let Some(reply) = outcome.reply {
+        answer += &format!(" ponder {}", reply.to_uci());
+    }
+    send(&answer);
 }

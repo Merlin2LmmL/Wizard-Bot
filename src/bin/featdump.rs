@@ -8,7 +8,7 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         if let Ok(pos) = Position::from_fen(line.trim()) {
-            out.write_all(&wizardbot_engine::datagen::record(&pos, 0, 0)).unwrap();
+            out.write_all(&wizardbot_engine::datagen::record(&pos, 0, 0, 0)).unwrap();
         }
     }
 }

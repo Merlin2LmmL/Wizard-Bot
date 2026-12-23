@@ -1,3 +1,4 @@
+use crate::bitboard::*;
 use crate::position::{Color, PieceType, Position};
 
 // Fixed-seed splitmix64 PRNG, evaluated at compile/const-eval time so the
@@ -97,6 +98,74 @@ pub fn castling_key(rights: u8) -> u64 {
 #[inline(always)]
 pub fn ep_file_key(file: u8) -> u64 {
     TABLE.ep_file[(file & 0x07) as usize]
+}
+
+const MOVE_SLOTS: usize = 1 << 13;
+
+/// Every move a piece can take back, where the change of the key it causes
+/// says: piece (white pawn to black king), smaller and larger square, 4 + 6 + 6
+/// bits. 0 is a free slot, collisions go to the next one.
+static MOVES: [u16; MOVE_SLOTS] = {
+    let mut slots = [0u16; MOVE_SLOTS];
+    let rays = &RAY_TABLES.rays;
+    let mut piece = 0;
+    while piece < 12 {
+        let mut a = 0;
+        while a < 64 {
+            let straight = rays[DIR_N][a] | rays[DIR_S][a] | rays[DIR_E][a] | rays[DIR_W][a];
+            let diagonal = rays[DIR_NE][a] | rays[DIR_NW][a] | rays[DIR_SE][a] | rays[DIR_SW][a];
+            let reach = match piece % 6 {
+                0 => 0,
+                1 => RAY_TABLES.knight[a],
+                2 => diagonal,
+                3 => straight,
+                4 => straight | diagonal,
+                _ => RAY_TABLES.king[a],
+            };
+            let mut b = a + 1;
+            while b < 64 {
+                if reach >> b & 1 != 0 {
+                    let mut slot = change_slot(move_change(piece, a, b));
+                    while slots[slot] != 0 {
+                        slot = (slot + 1) % MOVE_SLOTS;
+                    }
+                    slots[slot] = (piece << 12 | a << 6 | b) as u16;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        piece += 1;
+    }
+    slots
+};
+
+#[inline(always)]
+const fn move_change(piece: usize, a: usize, b: usize) -> u64 {
+    let keys = &TABLE.pieces[piece / 6][piece % 6];
+    keys[a] ^ keys[b] ^ TABLE.side
+}
+
+#[inline(always)]
+const fn change_slot(change: u64) -> usize {
+    change as usize % MOVE_SLOTS
+}
+
+/// The one move that makes this difference between two keys, if there is any:
+/// whose piece it is and the two squares.
+#[inline]
+pub fn single_move(change: u64) -> Option<(Color, u8, u8)> {
+    let mut slot = change_slot(change);
+    while MOVES[slot] != 0 {
+        let code = MOVES[slot] as usize;
+        let (piece, a, b) = (code >> 12, code >> 6 & 63, code & 63);
+        if move_change(piece, a, b) == change {
+            let color = if piece < 6 { Color::White } else { Color::Black };
+            return Some((color, a as u8, b as u8));
+        }
+        slot = (slot + 1) % MOVE_SLOTS;
+    }
+    None
 }
 
 /// Full from-scratch recomputation, used at position construction time and

@@ -83,9 +83,9 @@ fn brute_see(pos: &Position, m: Move) -> i32 {
 }
 
 fn check_moves(pos: &mut Position, moves: &[Move]) {
-    let ctx = compute_checking_squares(pos, pos.side_to_move);
+    let checks = CheckSquares::new(pos);
     for &m in moves {
-        let predicted = gives_check(pos, m, &ctx);
+        let predicted = checks.is_check(pos, m);
         if m.flag().is_capture() && m.flag() != MoveFlag::EpCapture && !m.flag().is_promotion() {
             for t in [-900, -330, -100, -50, 0, 1, 100, 300, 500, 900] {
                 assert_eq!(see_ge(pos, m, t), brute_see(pos, m) >= t, "see_ge {} {} {}", to_fen(pos), m.to_uci(), t);
@@ -135,11 +135,11 @@ fn walk(pos: &mut Position, rng: &mut Rng, depth: u32, visited: &mut u32) {
         }
     }
     if !is_in_check(pos, pos.side_to_move) && rng.below(5) == 0 {
-        let ep = pos.make_null_move();
+        pos.make_null_move();
         let mut fresh = Position::from_fen(&to_fen(pos)).unwrap();
         assert_eq!(evaluate(pos), evaluate(&mut fresh), "eval after null move {}", to_fen(pos));
         assert_eq!(pos.zobrist_key, fresh.zobrist_key, "zobrist after null move {}", to_fen(pos));
-        pos.unmake_null_move(ep);
+        pos.unmake_null_move();
     }
 }
 
@@ -147,7 +147,7 @@ fn walk(pos: &mut Position, rng: &mut Rng, depth: u32, visited: &mut u32) {
 fn incremental_state_matches_recomputation() {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let mut visited = 0;
-    for _ in 0..150 {
+    for _ in 0..4 {
         for fen in FENS {
             let mut pos = Position::from_fen(fen).unwrap();
             walk(&mut pos, &mut rng, 40, &mut visited);

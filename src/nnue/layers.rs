@@ -1,287 +1,154 @@
-// Ported from Stockfish sf_16 (68e1e9b3811e16cad014b590d7443b9063b3eb52),
-// see Stockfish/src/nnue/layers/affine_transform.h,
-//     Stockfish/src/nnue/layers/affine_transform_sparse_input.h,
-//     Stockfish/src/nnue/layers/clipped_relu.h,
-//     Stockfish/src/nnue/layers/sqr_clipped_relu.h
-//
-// Only the plain scalar fallback (the #if !defined(USE_SSSE3) /
-// affine_transform_non_ssse3 path, and the "Start = 0" scalar tails of the
-// ReLU layers) is ported -- all AVX2/AVX512/SSE/NEON intrinsic branches are
-// intentionally skipped per the task's scalar-only translation rule. Both
-// the AffineTransform "small input" specialization and
-// AffineTransformSparseInput fall back, in the non-SSSE3 case, to this same
-// dense scalar routine (verified by reading both header files: each calls
-// `affine_transform_non_ssse3<InputDimensions, PaddedInputDimensions,
-// OutputDimensions>(output, weights, biases, input)` in its #else branch).
+//! From the two sums to the three answers.
 
-use crate::nnue::aligned::Aligned;
-use crate::nnue::loader::Reader;
+use super::columns::*;
+use super::reader::Reader;
+use super::simd::*;
 
-/// ceil_to_multiple, Stockfish/src/nnue/nnue_common.h:84-87
-#[inline]
-pub const fn ceil_to_multiple(n: usize, base: usize) -> usize {
-    (n + base - 1) / base * base
+/// The widest sums there is room for.
+pub const MAX_WIDTH: usize = 2048;
+pub const OUTPUTS: usize = 3;
+const LAST: usize = 4 * HIDDEN;
+
+/// The weights of a layer with `HIDDEN` outputs.
+struct Weights {
+    columns: Vec<Column>,
+    /// So many columns can be multiplied and added up in 16 bits, whichever they
+    /// are and whatever the inputs.
+    at_once: usize,
 }
 
-/// MaxSimdWidth is always 32, regardless of target architecture.
-/// Stockfish/src/nnue/nnue_common.h:77
-pub const MAX_SIMD_WIDTH: usize = 32;
-
-/// Output count of the layer that uses the sparse path.
-const SPARSE_OUTPUTS: usize = 16;
-
-/// For every 8-bit mask the positions of its set bits, lowest first.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-static BLOCK_LISTS: [[u16; 8]; 256] = {
-    let mut lists = [[0u16; 8]; 256];
-    let mut mask = 0;
-    while mask < 256 {
-        let (mut bit, mut n) = (0, 0);
-        while bit < 8 {
-            if mask >> bit & 1 != 0 {
-                lists[mask][n] = bit as u16;
-                n += 1;
-            }
-            bit += 1;
-        }
-        mask += 1;
-    }
-    lists
-};
-
-/// A fully-connected (affine) layer with InputDimensions -> OutputDimensions,
-/// generic over both the AffineTransform "small input" specialization and
-/// AffineTransformSparseInput, since -- as noted above -- both reduce to the
-/// identical scalar dense routine and identical (non-scrambled) weight
-/// layout for a scalar-only (non-SSSE3) build.
-///
-/// Field/layout notes (verbatim from the C++, see file headers cited above):
-///   - BiasType = OutputType = i32
-///   - WeightType = i8
-///   - PaddedInputDimensions = ceil_to_multiple(InputDimensions, MaxSimdWidth)
-///   - weights has OutputDimensions * PaddedInputDimensions entries, stored
-///     row-major (row = output index, PaddedInputDimensions columns per
-///     row), because get_weight_index(i) == i when USE_SSSE3 is not defined
-///     (no scrambling in a scalar build).
-///   - propagate() only sums the first InputDimensions columns of each row
-///     (the padding columns exist only to keep the file's byte layout/
-///     stream position correct and are otherwise unused mathematically).
-pub struct AffineLayer {
-    pub input_dimensions: usize,
-    pub output_dimensions: usize,
-    pub padded_input_dimensions: usize,
-    pub biases: Aligned<i32>,
-    pub weights: Aligned<i8>, // [output_dimensions * padded_input_dimensions]
-    /// The weights regrouped by block of four inputs, so a block that is all
-    /// zero can be skipped. Only built for the large first layer.
-    sparse_weights: Aligned<i8>,
+pub struct Layers {
+    first_bias: Ints,
+    first: Weights,
+    second_bias: Ints,
+    second: Weights,
+    last_bias: [i32; OUTPUTS],
+    last: [Bytes<LAST>; OUTPUTS],
 }
 
-impl AffineLayer {
-    pub fn new_zeroed(input_dimensions: usize, output_dimensions: usize) -> Self {
-        let padded_input_dimensions = ceil_to_multiple(input_dimensions, MAX_SIMD_WIDTH);
-        AffineLayer {
-            input_dimensions,
-            output_dimensions,
-            padded_input_dimensions,
-            biases: Aligned::zeroed(output_dimensions),
-            weights: Aligned::zeroed(output_dimensions * padded_input_dimensions),
-            sparse_weights: Aligned::zeroed(0),
-        }
-    }
-
-    /// Hash value embedded in the evaluation file. Identical formula for
-    /// both AffineTransform (small-input specialization) and
-    /// AffineTransformSparseInput:
-    ///   Stockfish/src/nnue/layers/affine_transform.h:420-427
-    ///   Stockfish/src/nnue/layers/affine_transform_sparse_input.h:168-175
-    ///     hashValue = 0xCC03DAE4u;
-    ///     hashValue += OutputDimensions;
-    ///     hashValue ^= prevHash >> 1;
-    ///     hashValue ^= prevHash << 31;
-    pub fn hash_value(output_dimensions: u32, prev_hash: u32) -> u32 {
-        let mut hash_value: u32 = 0xCC03DAE4u32.wrapping_add(output_dimensions);
-        hash_value ^= prev_hash >> 1;
-        hash_value ^= prev_hash << 31;
-        hash_value
-    }
-
-    /// read_parameters: biases as little-endian i32, then weights as
-    /// little-endian i8 with identity index mapping (get_weight_index(i) ==
-    /// i when USE_SSSE3 is not defined).
-    /// Stockfish/src/nnue/layers/affine_transform.h:446-453
-    /// Stockfish/src/nnue/layers/affine_transform_sparse_input.h:194-201
-    pub fn read_parameters(&mut self, r: &mut Reader) -> std::io::Result<()> {
-        for b in self.biases.iter_mut() {
-            *b = r.read_i32_le()?;
-        }
-        for w in self.weights.iter_mut() {
-            *w = r.read_i8_le()?;
-        }
-        if self.input_dimensions >= 512 && self.output_dimensions == SPARSE_OUTPUTS {
-            self.build_sparse_weights();
-        }
-        Ok(())
-    }
-
-    fn build_sparse_weights(&mut self) {
-        let blocks = self.input_dimensions / 4;
-        self.sparse_weights = Aligned::zeroed(blocks * SPARSE_OUTPUTS * 4);
-        for block in 0..blocks {
-            for out in 0..SPARSE_OUTPUTS {
-                for k in 0..4 {
-                    self.sparse_weights[(block * SPARSE_OUTPUTS + out) * 4 + k] =
-                        self.weights[out * self.padded_input_dimensions + block * 4 + k];
-                }
-            }
-        }
-    }
-
-    /// affine_transform_non_ssse3, Stockfish/src/nnue/layers/affine_transform.h:147-153:
-    ///   std::int32_t sum = biases[i];
-    ///   for (j in 0..InputDimensions) sum += weights[offset + j] * input[j];
-    ///   output[i] = sum;
-    pub fn propagate_into(&self, input: &[u8], output: &mut [i32]) {
-        debug_assert!(input.len() >= self.input_dimensions);
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        if !self.sparse_weights.is_empty() {
-            unsafe { self.propagate_sparse_avx2(input, output) };
-            return;
-        }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        if input.len() == self.padded_input_dimensions && self.output_dimensions % 4 == 0 {
-            unsafe { self.propagate_avx2(input, output) };
-            return;
-        }
-        for i in 0..self.output_dimensions {
-            let offset = i * self.padded_input_dimensions;
-            let row = &self.weights[offset..offset + self.input_dimensions];
-            let dot: i32 = row.iter().zip(input).map(|(&w, &x)| w as i32 * x as i32).sum();
-            output[i] = self.biases[i].wrapping_add(dot);
-        }
+/// Products of the lower and the upper half of a sum, as bytes.
+#[inline(always)]
+unsafe fn pair_up(sums: *const i16, width: usize, out: *mut u8) {
+    let top = all_shorts(255);
+    let product = |j: usize| {
+        let low = min_shorts(max_shorts(load(sums.add(j)), all_shorts(0)), top);
+        // a negative factor makes the product negative, which to_bytes turns to 0
+        scaled_product(low, min_shorts(load(sums.add(j + width / 2)), top))
+    };
+    for j in (0..width / 2).step_by(2 * SHORTS) {
+        store(out.add(j), to_bytes(product(j), product(j + SHORTS)));
     }
 }
 
-impl AffineLayer {
-    /// Most of the transformed features are zero, so only add up the blocks
-    /// of four inputs that aren't.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn propagate_sparse_avx2(&self, input: &[u8], output: &mut [i32]) {
-        use std::arch::x86_64::*;
-        assert!(input.len() >= self.input_dimensions && output.len() >= SPARSE_OUTPUTS);
-        // first note which blocks count, then work through them without a
-        // branch that depends on the data
-        let mut active = [0u16; 512];
-        let mut n = 0;
-        assert!(self.input_dimensions / 4 + 8 <= active.len());
-        for j in (0..self.input_dimensions).step_by(32) {
-            let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
-            // inputs are at most 127, so a block is non-zero iff it's positive as i32
-            let positive = _mm256_cmpgt_epi32(x, _mm256_setzero_si256());
-            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(positive)) as usize;
-            let found = _mm_add_epi16(_mm_loadu_si128(BLOCK_LISTS[mask].as_ptr() as *const __m128i), _mm_set1_epi16((j / 4) as i16));
-            _mm_storeu_si128(active.as_mut_ptr().add(n) as *mut __m128i, found);
-            n += mask.count_ones() as usize;
-        }
+/// Clipped values and clipped squares of a layer's outputs, one after the other.
+#[inline(always)]
+fn activate(sums: &Ints, out: &mut [u8]) {
+    let (plain, squares) = out.split_at_mut(HIDDEN);
+    for i in 0..HIDDEN {
+        // beyond 16 bits both are at their limit anyway
+        let v = sums.0[i].clamp(-32767, 32767);
+        plain[i] = (v >> 6).clamp(0, 127) as u8;
+        squares[i] = (v * v >> 19).min(127) as u8;
+    }
+}
 
-        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
-        let ones = _mm256_set1_epi16(1);
-        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
-        let add = |sum: __m256i, x: __m256i, w: __m256i| _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones));
-        #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
-        let add = |sum: __m256i, x: __m256i, w: __m256i| _mm256_dpbusd_epi32(sum, x, w);
-
-        let load = |i: usize| {
-            let block = active[i] as usize;
-            let x = _mm256_set1_epi32(std::ptr::read_unaligned(input.as_ptr().add(block * 4) as *const i32));
-            let w = self.sparse_weights.as_ptr().add(block * SPARSE_OUTPUTS * 4);
-            (x, _mm256_load_si256(w as *const __m256i), _mm256_load_si256(w.add(32) as *const __m256i))
+impl Weights {
+    fn read(file: &mut Reader, inputs: usize) -> Result<Weights, String> {
+        let columns = read_columns(file, inputs)?;
+        // the most that a pair of inputs can add to a short, in units of 127
+        let largest = |column: &Column| {
+            let pairs = column.0.iter().flat_map(|w| [[w[0], w[1]], [w[2], w[3]]]);
+            let sum = |pair: [i8; 2], sign: i32| pair.iter().map(|&w| (sign * w as i32).max(0)).sum::<i32>();
+            pairs.map(|pair| sum(pair, 1).max(sum(pair, -1))).max().unwrap()
         };
-        let mut lo = _mm256_loadu_si256(self.biases.as_ptr() as *const __m256i);
-        let mut hi = _mm256_loadu_si256(self.biases.as_ptr().add(8) as *const __m256i);
-        // a second set of sums keeps two blocks in flight at once
-        let mut lo2 = _mm256_setzero_si256();
-        let mut hi2 = _mm256_setzero_si256();
-        let mut i = 0;
-        while i + 2 <= n {
-            let (x, w_lo, w_hi) = load(i);
-            lo = add(lo, x, w_lo);
-            hi = add(hi, x, w_hi);
-            let (x, w_lo, w_hi) = load(i + 1);
-            lo2 = add(lo2, x, w_lo);
-            hi2 = add(hi2, x, w_hi);
-            i += 2;
-        }
-        if i < n {
-            let (x, w_lo, w_hi) = load(i);
-            lo = add(lo, x, w_lo);
-            hi = add(hi, x, w_hi);
-        }
-        _mm256_storeu_si256(output.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(lo, lo2));
-        _mm256_storeu_si256(output.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(hi, hi2));
+        let mut largest: Vec<i32> = columns.iter().map(largest).collect();
+        largest.sort_by(|a, b| b.cmp(a));
+        let mut room = i16::MAX as i32 / 127;
+        let fits = |weight: &&i32| {
+            room -= **weight;
+            room >= 0
+        };
+        let at_once = largest.iter().take_while(fits).count();
+        Ok(Weights { columns, at_once })
     }
 
-    /// Four output rows at a time. Inputs are at most 127, so the i16
-    /// pairwise sums of maddubs can't saturate.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn propagate_avx2(&self, input: &[u8], output: &mut [i32]) {
-        use std::arch::x86_64::*;
-        assert!(output.len() >= self.output_dimensions);
-        assert!(self.weights.len() >= self.output_dimensions * self.padded_input_dimensions);
-        let ones = _mm256_set1_epi16(1);
-        let stride = self.padded_input_dimensions;
-        for i in (0..self.output_dimensions).step_by(4) {
-            let mut sums = [_mm256_setzero_si256(); 4];
-            for j in (0..stride).step_by(32) {
-                let x = _mm256_loadu_si256(input.as_ptr().add(j) as *const __m256i);
-                for (k, sum) in sums.iter_mut().enumerate() {
-                    let w = _mm256_loadu_si256(self.weights.as_ptr().add((i + k) * stride + j) as *const __m256i);
-                    let pairs = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones);
-                    *sum = _mm256_add_epi32(*sum, pairs);
+    /// Adds the products with all inputs, which are 0 to 127, to `sums`. So many
+    /// of them are active that looking for the others takes longer.
+    ///
+    /// SAFETY: there are four inputs for each column.
+    #[inline(always)]
+    unsafe fn add_to(&self, sums: &mut [Vector; VECTORS], inputs: *const u8) {
+        if cfg!(target_feature = "avx512vnni") {
+            // each addition waits for the one before, so keep two sums going
+            let mut others = [all_ints(0); VECTORS];
+            for (i, pair) in self.columns.chunks_exact(2).enumerate() {
+                add_column(sums, inputs.add(8 * i), &pair[0]);
+                add_column(&mut others, inputs.add(8 * i + 4), &pair[1]);
+            }
+            for (sum, other) in sums.iter_mut().zip(others) {
+                *sum = add_ints(*sum, other);
+            }
+            return;
+        }
+        for (chunk, columns) in self.columns.chunks(self.at_once).enumerate() {
+            let inputs = inputs.add(4 * self.at_once * chunk) as *const i32;
+            let mut shorts = [all_shorts(0); VECTORS];
+            for (i, column) in columns.iter().enumerate() {
+                let inputs = all_ints(inputs.add(i).read());
+                for (i, v) in shorts.iter_mut().enumerate() {
+                    *v = add_shorts(*v, multiply_bytes(inputs, load(column.0.as_ptr().add(i * SHORTS / 2))));
                 }
             }
-            let ab = _mm256_hadd_epi32(sums[0], sums[1]);
-            let cd = _mm256_hadd_epi32(sums[2], sums[3]);
-            let abcd = _mm256_hadd_epi32(ab, cd);
-            let total = _mm_add_epi32(_mm256_castsi256_si128(abcd), _mm256_extracti128_si256::<1>(abcd));
-            let biases = _mm_loadu_si128(self.biases.as_ptr().add(i) as *const __m128i);
-            _mm_storeu_si128(output.as_mut_ptr().add(i) as *mut __m128i, _mm_add_epi32(total, biases));
+            for (sum, v) in sums.iter_mut().zip(shorts) {
+                *sum = add_short_pairs(*sum, v);
+            }
         }
     }
 }
 
-/// ClippedReLU::propagate scalar tail.
-/// Stockfish/src/nnue/layers/clipped_relu.h:169-172:
-///   output[i] = clamp(input[i] >> WeightScaleBits, 0, 127) as uint8
-pub fn clipped_relu_into(input: &[i32], weight_scale_bits: u32, output: &mut [u8]) {
-    for (o, &v) in output.iter_mut().zip(input) {
-        // arithmetic shift, matches C++ on negative ints
-        *o = (v >> weight_scale_bits).clamp(0, 127) as u8;
+impl Layers {
+    pub fn read(file: &mut Reader, width: usize) -> Result<Layers, String> {
+        let first_bias = read_ints(file)?;
+        let first = Weights::read(file, width)?;
+        let second_bias = read_ints(file)?;
+        let second = Weights::read(file, 2 * HIDDEN)?;
+        let mut last_bias = [0; OUTPUTS];
+        for v in &mut last_bias {
+            *v = file.i32()?;
+        }
+        let mut last = [Bytes([0; LAST]), Bytes([0; LAST]), Bytes([0; LAST])];
+        for row in &mut last {
+            let mut weights = [0; LAST];
+            file.raw(&mut weights)?;
+            row.0 = weights.map(|w| w as u8);
+        }
+        Ok(Layers { first_bias, first, second_bias, second, last_bias, last })
     }
-}
 
-/// SqrClippedReLU::propagate scalar tail.
-/// Stockfish/src/nnue/layers/sqr_clipped_relu.h:107-112:
-///   output[i] = clamp( (((int64)input[i]*input[i]) >> (2*WeightScaleBits)) / 128, 0, 127 )
-/// NOTE: the division by 128 happens BEFORE the clamp in the original
-/// (`std::min(127ll, X / 128)`), not after -- order matters since it's
-/// integer division, so we must match it exactly.
-pub fn sqr_clipped_relu_into(input: &[i32], weight_scale_bits: u32, output: &mut [u8]) {
-    for (o, &v) in output.iter_mut().zip(input) {
-        let v64 = v as i64;
-        let squared = v64.wrapping_mul(v64);
-        let shifted = squared >> (2 * weight_scale_bits);
-        // shifted >= 0 here, so this truncates the same way C++ does
-        *o = (shifted / 128).clamp(0, 127) as u8;
+    /// SAFETY: `sums` are `width` numbers each, aligned to 64 bytes, and
+    /// `width` is the one the layers were read with.
+    #[inline(always)]
+    pub unsafe fn run(&self, sums: [*const i16; 2], width: usize) -> [i32; OUTPUTS] {
+        let mut x = Bytes([0; MAX_WIDTH]);
+        let inputs = x.0.as_mut_ptr();
+        pair_up(sums[0], width, inputs);
+        pair_up(sums[1], width, inputs.add(width / 2));
+
+        let mut hidden = load_ints(&self.first_bias);
+        self.first.add_to(&mut hidden, inputs);
+        let mut a = Bytes([0; LAST]);
+        activate(&store_ints(hidden), &mut a.0[..2 * HIDDEN]);
+        let mut hidden = load_ints(&self.second_bias);
+        self.second.add_to(&mut hidden, a.0.as_ptr());
+        activate(&store_ints(hidden), &mut a.0[2 * HIDDEN..]);
+
+        let mut out = [all_ints(0); OUTPUTS];
+        for at in (0..LAST).step_by(2 * SHORTS) {
+            let inputs = load(a.0.as_ptr().add(at));
+            for (sum, weights) in out.iter_mut().zip(&self.last) {
+                *sum = add_products(*sum, inputs, load(weights.0.as_ptr().add(at)));
+            }
+        }
+        std::array::from_fn(|i| self.last_bias[i] + std::mem::transmute::<Vector, [i32; SHORTS / 2]>(out[i]).iter().sum::<i32>())
     }
-}
-
-/// ClippedReLU::get_hash_value, Stockfish/src/nnue/layers/clipped_relu.h:45-49
-/// (identical formula used for SqrClippedReLU, since it's not hashed
-/// separately in Network::get_hash_value -- see nnue_architecture.h -- but
-/// we still expose it for completeness/documentation).
-pub fn clipped_relu_hash_value(prev_hash: u32) -> u32 {
-    0x538D24C7u32.wrapping_add(prev_hash)
 }
