@@ -7,7 +7,7 @@
 use super::squares::Squares;
 use super::{Attacks, Evaluation, Network, View, STACKS};
 use crate::bitboard::pop_lsb;
-use crate::memory::Stack;
+use crate::memory::{fetch_soon, Stack};
 use crate::nnue::aligned::Aligned;
 use crate::nnue::inputs::{self, Board, Relations};
 use crate::nnue::simd::*;
@@ -96,7 +96,12 @@ impl Rows {
         relations.inputs(before, after, inputs::View::new(view.side, view.turn), &mut changes);
         for (list, numbers) in [(&mut self.put, &changes.new), (&mut self.take, &changes.gone)] {
             for &number in numbers.as_slice() {
-                list.push(net.relation_row(number as usize));
+                let row = net.relation_row(number as usize);
+                // the rows lie all over the memory and are needed in a moment
+                for line in 0..4 {
+                    fetch_soon(row.wrapping_add(64 * line));
+                }
+                list.push(row);
             }
         }
     }
@@ -132,6 +137,13 @@ unsafe fn apply<const BYTES: bool>(from: *const i16, to: *mut i16, rows: &Rows, 
     for start in (0..width).step_by(BLOCK * SHORTS) {
         let mut block: [Vector; BLOCK] = std::array::from_fn(|i| load(from.add(start + i * SHORTS)));
         for pair in pairs() {
+            if BYTES {
+                for row in pair {
+                    for line in (0..BLOCK * SHORTS).step_by(64) {
+                        fetch_soon(row.wrapping_add(start + 2 * BLOCK * SHORTS + line));
+                    }
+                }
+            }
             for i in (0..BLOCK).step_by(2) {
                 let [first, second] = difference(pair, start + i * SHORTS);
                 block[i] = add_shorts(block[i], first);

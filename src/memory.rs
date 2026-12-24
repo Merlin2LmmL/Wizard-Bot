@@ -75,3 +75,16 @@ impl<T: Copy, const N: usize> Stack<T, N> {
         unsafe { std::slice::from_raw_parts(self.entries.as_ptr() as *const T, self.len) }
     }
 }
+
+/// Has the processor load the cache line at this address in the meantime.
+#[inline(always)]
+pub fn fetch_soon<T>(at: *const T) {
+    // SAFETY: prefetching has no effect on memory, whatever the address.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch::<_MM_HINT_T0>(at as *const i8);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}

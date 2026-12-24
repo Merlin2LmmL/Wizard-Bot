@@ -108,12 +108,7 @@ impl Table {
 
     #[inline(always)]
     pub fn prefetch(&self, key: u64) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetching has no effect on memory.
-        unsafe {
-            use std::arch::x86_64::*;
-            _mm_prefetch::<_MM_HINT_T0>(self.line(key) as *const Line as *const i8);
-        }
+        crate::memory::fetch_soon(self.line(key));
     }
 
     #[inline]

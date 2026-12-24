@@ -44,6 +44,8 @@ struct Ply {
     looked: u8,
 }
 
+/// Not worked out yet.
+const NO_REDUCTION: i32 = i32::MIN;
 const BLANK: Ply = Ply { mv: Move::NULL, trace: NO_TRACE, in_check: false, eval: NO_EVAL, excluded: Move::NULL, rest: 0, cutoffs: 0, reduced: 0, count: 0, late: 0, on_line: false, doubt: USUAL, looked: 0 };
 
 /// What a search found out about the positions inside its tree: the last word on
@@ -188,7 +190,7 @@ impl Worker {
             lines: vec![Line { moves: [Move::NULL; MAX_PLY + 1], len: 0 }; MAX_PLY + 2],
             history,
             corrections,
-            reductions: vec![[0; 64]; 64],
+            reductions: vec![[NO_REDUCTION; 64]; 64],
             root_moves: Vec::new(),
             depth: 0,
             selective_depth: 0,
@@ -218,7 +220,9 @@ impl Worker {
         generate_legal_moves(pos, &mut moves);
         let moves = moves.as_slice().iter().filter(|m| wanted.is_empty() || wanted.contains(m));
         self.root_moves = moves.map(|&mv| RootMove { mv, score: -INFINITE, line: vec![mv], nodes: 0 }).collect();
-        for (depth, row) in self.reductions.iter_mut().enumerate() {
+        // they only change with the parameters
+        let fresh = !cfg!(feature = "fixed-params") || self.reductions[1][1] == NO_REDUCTION;
+        for (depth, row) in self.reductions.iter_mut().enumerate().filter(|_| fresh) {
             for (count, r) in row.iter_mut().enumerate() {
                 let (depth, count) = (depth.max(1) as f64, count.max(1) as f64);
                 let product = RED_BOTH() as f64 * count.ln() * depth.ln();
@@ -426,6 +430,9 @@ impl Worker {
 
     /// A position that leads nowhere is worth less and less.
     fn faded(&self, raw: i32) -> i32 {
+        if self.harvest.is_some() {
+            return raw;
+        }
         raw * (FIFTY() - self.pos.halfmove_clock as i32) / FIFTY()
     }
 
@@ -444,6 +451,11 @@ impl Worker {
         let (value, doubt) = crate::eval::evaluate_with_doubt(&mut self.pos);
         self.doubt = doubt;
         let mut value = value.clamp(-EVAL_BOUND, EVAL_BOUND);
+        if self.harvest.is_some() {
+            // a network that learns from these scores would take our adjustments
+            // for its own, and they would add up from one to the next
+            return value;
+        }
         if EVAL_MASS() != 0 || self.mood != 0 {
             let mass = self.mass();
             let ours = if self.pos.side_to_move == self.root_side { self.mood } else { -self.mood };
