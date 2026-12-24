@@ -14,7 +14,7 @@
 <a href="https://github.com/Merlin2LmmL/Wizard-Bot/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/Merlin2LmmL/Wizard-Bot?style=flat-square"></a>
 <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Merlin2LmmL/Wizard-Bot?style=flat-square"></a>
 
-[Play against it](https://lichess.org/?user=PlayAgainstMyBot#friend) · [Watch it live](https://lichess.org/@/PlayAgainstMyBot/tv) · [Download](https://github.com/Merlin2LmmL/Wizard-Bot/releases/latest) · [Changelog](CHANGELOG.md)
+[Play against it](https://lichess.org/?user=PlayAgainstMyBot#friend), [Watch it live](https://lichess.org/@/PlayAgainstMyBot/tv), [Download](https://github.com/Merlin2LmmL/Wizard-Bot/releases/latest), [Changelog](CHANGELOG.md)
 
 </div>
 
